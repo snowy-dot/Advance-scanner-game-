@@ -1,11 +1,24 @@
 --!nocheck
 -- ==============================================================
---  PHANTOM SCANNER v18.1 — FULL GAME COVERAGE + ANTI-FREEZE
+--  PHANTOM SCANNER v19.0 — GETGC + CLOSURE ANALYSIS + FULL SPY
 --  UI: Rayfield (primary) → inline fallback
---  New: CoreGui/CorePackages/Backpack walk, getscripts()/
---       getloadedModules()/getrunningScripts() discovery,
---       script type classification (Script/LocalScript/
---       ModuleScript/CoreScript/Dynamic), no export cap.
+--  New in v19:
+--    - getgc() walk (catches loadstring'd code not in tree)
+--    - getsenv() env dump (module export analysis)
+--    - obfuscator detection (Luraph/Moonsec/IronBrew/PSU)
+--    - garbage source filter (keeps stats honest)
+--    - parallel decompile (concurrency capped)
+--    - remote arg inference from source
+--    - __index/__newindex spy (property mutations)
+--    - require() hook
+--    - JSON export alongside .txt
+--    - chunked export builder (no 500ms freeze)
+--    - fixed: getrunningScripts thread handling
+--    - fixed: Dynamic type dedup hash
+--    - fixed: needDecomp negative guard
+--    - fixed: buildExport yield placement
+--    - fixed: ServerScriptService/ServerStorage removed (client-empty)
+--    - fixed: CoreGui children double-walk removed
 -- ==============================================================
 
 local Players            = game:GetService("Players")
@@ -34,12 +47,19 @@ local hookmetamethod    = getExecFunc("hookmetamethod")
 local getrawmetatable   = getExecFunc("getrawmetatable")
 local setreadonly       = getExecFunc("setreadonly")
 local getnamecallmethod = getExecFunc("getnamecallmethod")
--- NEW v18: script discovery functions
 local getscripts        = getExecFunc("getscripts")
 local getloadedModules  = getExecFunc("getloadedModules")
 local getrunningScripts = getExecFunc("getrunningScripts")
+-- v19 NEW
+local getgc             = getExecFunc("getgc")
+local hookfunction      = getExecFunc("hookfunction")
+local getsenv           = getExecFunc("getsenv")
+local getrenv           = getExecFunc("getrenv")
+local getconstants      = getExecFunc("getconstants")
+local getupvalues       = getExecFunc("getupvalues")
+local debuginfo         = debug and debug.info
 
-if not writefile then warn("[Phantom v18] CRITICAL: writefile not available. Cannot save.") end
+if not writefile then warn("[Phantom v19] CRITICAL: writefile not available.") end
 
 -- ============== GAME IDENTITY ==============
 
@@ -64,37 +84,32 @@ end
 local safeGameName = sanitizeFilename(GameName)
 local timestamp = os.time()
 local EXPORT_FILENAME = safeGameName .. "_" .. tostring(PlaceId) .. ".txt"
+local JSON_FILENAME   = safeGameName .. "_" .. tostring(PlaceId) .. ".json"
 
 -- ============== SAVE HELPERS ==============
 
 local SAVED_PATH = nil
+local SAVED_JSON = nil
 
-local function attemptSave(content)
+local function attemptSave(content, filename)
     if not writefile then return nil end
-    local ok, err = pcall(function() writefile(EXPORT_FILENAME, content) end)
+    local ok, err = pcall(function() writefile(filename, content) end)
     if ok then
-        print("[Phantom SAVE] OK: " .. EXPORT_FILENAME)
-        return EXPORT_FILENAME
+        print("[Phantom SAVE] OK: " .. filename)
+        return filename
     end
-    print("[Phantom SAVE] direct write failed: " .. tostring(err))
-    local retryName = safeGameName .. "_" .. tostring(PlaceId) .. "_" .. tostring(timestamp) .. ".txt"
+    print("[Phantom SAVE] write failed: " .. tostring(err))
+    local retryName = filename:gsub("%.txt$", "_"):gsub("%.json$", "_")
+    retryName = retryName .. "_" .. tostring(timestamp) .. filename:match("%.[^%.]+$")
     local ok2 = pcall(function() writefile(retryName, content) end)
     if ok2 then
         print("[Phantom SAVE] OK (retry): " .. retryName)
         return retryName
     end
-    local shortName = "phantom_" .. tostring(timestamp) .. ".txt"
-    local ok3 = pcall(function() writefile(shortName, content) end)
-    if ok3 then
-        print("[Phantom SAVE] OK (short): " .. shortName)
-        return shortName
-    end
-    print("[Phantom SAVE] ALL ATTEMPTS FAILED")
     return nil
 end
 
--- ============== UI LIB: Rayfield ONLY → inline fallback ==============
--- Kai's standing instruction: Rayfield only, no WindUI
+-- ============== UI LIB (Rayfield → inline) ==============
 
 local UI
 local usingLib = "unknown"
@@ -119,12 +134,7 @@ for _, url in ipairs(rayfieldUrls) do
     end
 end
 
--- No WindUI — Kai said Rayfield only. Straight to inline if Rayfield fails.
-
--- Normalize API across all three backends
 if usingLib == "rayfield" then
-    -- Rayfield: CreateWindow -> MakeWindow, CreateTab -> MakeTab
-    -- No native Description field — use CreateParagraph above each element
     local Rayfield = UI
     local Shim = {}
     function Shim:MakeWindow(opts)
@@ -137,7 +147,6 @@ if usingLib == "rayfield" then
         })
         function w:MakeTab(tOpts)
             local tab = Rayfield:CreateTab(tOpts.Title, tOpts.Icon)
-            -- wrap each Create method to normalize names
             local wrapped = {}
             function wrapped:AddParagraph(pOpts)
                 Rayfield:CreateParagraph({ Title = pOpts.Title or "", Content = pOpts.Description or "" })
@@ -208,9 +217,7 @@ if usingLib == "rayfield" then
         pcall(function() Rayfield:Destroy() end)
     end
     UI = Shim
-
 else
-    -- Inline fallback UI (API-compatible)
     warn("[Phantom UI] Rayfield unreachable — building inline fallback")
     usingLib = "inline"
     local UserInputService = game:GetService("UserInputService")
@@ -219,7 +226,7 @@ else
     if not parentTarget then parentTarget = LocalPlayer:WaitForChild("PlayerGui") end
 
     local screenGui = Instance.new("ScreenGui")
-    screenGui.Name = "Phantom_v18"
+    screenGui.Name = "Phantom_v19"
     screenGui.ResetOnSpawn = false
     screenGui.DisplayOrder = 9999
     screenGui.Parent = parentTarget
@@ -238,7 +245,7 @@ else
     titleBar.TextColor3 = Color3.fromRGB(220, 200, 255)
     titleBar.Font = Enum.Font.SourceSansBold
     titleBar.TextSize = 15
-    titleBar.Text = "  Phantom Scanner v18 (fallback)"
+    titleBar.Text = "  Phantom Scanner v19 (fallback)"
     titleBar.TextXAlignment = Enum.TextXAlignment.Left
     titleBar.Parent = mainFrame
 
@@ -325,11 +332,11 @@ else
             local tab = { name = tOpts.Title }
             local tb = Instance.new("TextButton")
             tb.Name = tOpts.Title
-            tb.Size = UDim2.new(0, 85, 1, 0)
+            tb.Size = UDim2.new(0, 80, 1, 0)
             tb.BackgroundColor3 = Color3.fromRGB(35, 35, 42)
             tb.TextColor3 = Color3.fromRGB(220, 220, 230)
             tb.Font = Enum.Font.SourceSans
-            tb.TextSize = 12
+            tb.TextSize = 11
             tb.Text = tOpts.Title
             tb.Parent = tabBar
             tb.MouseButton1Click:Connect(function() showTab(tOpts.Title) end)
@@ -356,6 +363,7 @@ else
                 p.TextWrapped = true
                 p.Text = (pOpts.Title or "") .. (pOpts.Description and (": " .. pOpts.Description) or "")
                 p.Parent = tf
+                return { Set = function(self, o) p.Text = (o.Title or "") .. (o.Description and (": " .. o.Description) or "") end }
             end
 
             function tab:AddSection(sOpts)
@@ -422,7 +430,15 @@ else
 
             function tab:AddDropdown(dOpts)
                 makeDescLabel(tf, dOpts.Description)
-                local optsList = dOpts.Values or {}
+                local optsList = {}
+                if dOpts.Values then
+                    if type(dOpts.Values) == "table" then
+                        for k, v in pairs(dOpts.Values) do
+                            table.insert(optsList, type(k) == "number" and v or k)
+                        end
+                    end
+                end
+                if #optsList == 0 then optsList = { "(none)" } end
                 local sel = dOpts.Default or optsList[1]
                 local b = makeControl(tf, 28)
                 local function refresh()
@@ -436,6 +452,14 @@ else
                     refresh()
                     dOpts.Callback(sel)
                 end)
+                return {
+                    Refresh = function(self, newList, _)
+                        optsList = newList or {}
+                        if #optsList == 0 then optsList = { "(none)" } end
+                        sel = optsList[1]
+                        refresh()
+                    end
+                }
             end
 
             function tab:AddInput(iOpts)
@@ -496,24 +520,32 @@ else
     UI = Shim
 end
 
--- ============== CONFIG (mutable from Settings tab) ==============
+-- ============== CONFIG ==============
 
 local CFG = {
     frameBudgetMS   = 8,
-    maxInstances    = 5000000,  -- v18: raised from 1M to 5M
+    maxInstances    = 5000000,
     decompRetries   = 2,
     decompWait      = 1,
     saveBytecode    = true,
-    maxBytecodeDump = 50000,    -- v18: raised from 20k
-    skipCharacters  = false,
-    maxSourceChars  = 500000,   -- v18: raised from 300k
-    scanCoreGui     = true,     -- v18: new — walk CoreGui/CorePackages
-    scanBackpack    = true,     -- v18: new — walk player backpack tools
-    useExecDiscovery = true,    -- v18: new — use getscripts/getloadedModules/getrunningScripts
-    yieldChunk       = 10,      -- v18.2: lowered from 25 to 10 (stronger anti-freeze)
-    maxScripts      = 0,       -- v18.1: 0 = no limit, set N to cap script count
-    skipWorkspace   = false,   -- v18.2: skip Workspace descent (for massive games like CC2)
-    wsDepthLimit     = 5,       -- v18.2: default 5 — catches scripts in Workspace.Folder.Script but not car parts
+    maxBytecodeDump = 50000,
+    maxSourceChars  = 500000,
+    scanCoreGui     = true,
+    scanBackpack    = true,
+    useExecDiscovery = true,
+    yieldChunk       = 10,
+    maxScripts      = 0,
+    skipWorkspace   = false,
+    wsDepthLimit     = 5,
+    -- v19 NEW
+    useGcWalk        = true,
+    gcFunctionCap    = 5000,
+    useEnvDump       = true,
+    filterGarbage    = true,
+    parallelDecompile = true,
+    parallelCap      = 4,
+    inferRemoteArgs  = true,
+    saveJson         = true,
 }
 
 -- ============== STATE ==============
@@ -528,90 +560,25 @@ local State = {
     bdDetections = {},
     webhookHits = {},
     requireMap = {},
-    scriptTypes = {Script = 0, LocalScript = 0, ModuleScript = 0, CoreScript = 0, Dynamic = 0},
+    obfuscators = {},           -- v19
+    remoteArgPatterns = {},     -- v19
+    envDumps = {},              -- v19
+    gcFunctions = {},           -- v19
+    scriptTypes = {Script = 0, LocalScript = 0, ModuleScript = 0, CoreScript = 0, Dynamic = 0, GCFunction = 0},
     stats = {
         total = 0, source = 0, bytecode = 0, needDecomp = 0, failed = 0, deduped = 0,
         instancesWalked = 0, containersFailed = 0,
-        execDiscovered = 0, -- v18: scripts found via executor functions
+        execDiscovered = 0, gcDiscovered = 0, envDumped = 0, garbageFiltered = 0, obfuscated = 0,
     },
     scanning = false,
     lastScan = nil,
     lastFingerprint = nil,
     lastGenre = nil,
     lastExport = nil,
+    lastJson = nil,
 }
 
--- ============== WALK ENGINE (v18: expanded containers) ==============
-
-local junkValueNames = {
-    OriginalSize = true,
-    OriginalPosition = true,
-    AvatarPartScaleType = true
-}
-
-local function getContainers()
-    local list = {}
-    local function tryAdd(svc)
-        pcall(function()
-            local s = game:GetService(svc)
-            if s then list[#list + 1] = s end
-        end)
-    end
-    -- standard services
-    if not CFG.skipWorkspace then
-        tryAdd("Workspace")
-    end
-    tryAdd("ReplicatedStorage")
-    tryAdd("ReplicatedFirst")
-    tryAdd("StarterGui")
-    tryAdd("StarterPack")
-    tryAdd("StarterPlayer")
-    tryAdd("Lighting")
-    tryAdd("SoundService")
-    tryAdd("Teams")
-    tryAdd("ServerScriptService")
-    tryAdd("ServerStorage")
-    tryAdd("Players")
-    -- v18 NEW: RobloxReplicatedStorage (server-only replicated storage)
-    tryAdd("RobloxReplicatedStorage")
-
-    -- player-specific containers
-    pcall(function()
-        if LocalPlayer:FindFirstChild("PlayerScripts") then
-            list[#list + 1] = LocalPlayer.PlayerScripts
-        end
-    end)
-    pcall(function()
-        if LocalPlayer:FindFirstChild("PlayerGui") then
-            list[#list + 1] = LocalPlayer.PlayerGui
-        end
-    end)
-    -- v18 NEW: player backpack (contains tools with LocalScripts)
-    if CFG.scanBackpack then
-        pcall(function()
-            if LocalPlayer:FindFirstChild("Backpack") then
-                list[#list + 1] = LocalPlayer.Backpack
-            end
-        end)
-    end
-
-    -- v18 NEW: CoreGui and CorePackages (Roblox internal scripts)
-    if CFG.scanCoreGui then
-        tryAdd("CoreGui")
-        tryAdd("CorePackages")
-        pcall(function()
-            local cg = game:GetService("CoreGui")
-            if cg then
-                -- also walk VersionedApp subfolders
-                for _, child in ipairs(cg:GetChildren()) do
-                    list[#list + 1] = child
-                end
-            end
-        end)
-    end
-
-    return list
-end
+-- ============== UTILITY ==============
 
 local function quickHash(str)
     if not str then return "nil" end
@@ -622,45 +589,117 @@ local function quickHash(str)
     return string.format("%08x", h)
 end
 
-local function buildStatsLine()
-    return string.format(
-        "scripts: %d | remotes: %d | npcs: %d\nplayers: %d | values: %d | items: %d\nScript: %d | Local: %d | Module: %d | Core: %d | Dynamic: %d",
-        State.stats.total,
-        #State.remotes.events + #State.remotes.functions,
-        #State.objects.humanoids,
-        #State.objects.players,
-        #State.objects.values,
-        #State.objects.tools,
-        State.scriptTypes.Script,
-        State.scriptTypes.LocalScript,
-        State.scriptTypes.ModuleScript,
-        State.scriptTypes.CoreScript,
-        State.scriptTypes.Dynamic
-    )
+local function isGarbageSource(src)
+    if not src or #src < 20 then return true end
+    local sample = math.min(#src, 500)
+    local printable = 0
+    for i = 1, sample do
+        local b = string.byte(src, i)
+        if (b >= 32 and b < 127) or b == 10 or b == 9 or b == 13 then
+            printable = printable + 1
+        end
+    end
+    return (printable / sample) < 0.7
 end
+
+local function detectObfuscator(bc)
+    if not bc or #bc < 16 then return nil end
+    if bc:find("Luraph", 1, true) then return "Luraph" end
+    if bc:find("Moonsec", 1, true) then return "Moonsec" end
+    if bc:find("IronBrew", 1, true) then return "IronBrew" end
+    if bc:find("PSU", 1, true) then return "PSU" end
+    -- structural: modified Luau header
+    if bc:sub(1, 4) == "\x1bLua" then
+        local vb = bc:byte(5)
+        if vb and vb > 5 then return "ModifiedLuau" end
+    end
+    -- high entropy check
+    local sample = math.min(#bc, 1024)
+    local unique = {}
+    local count = 0
+    for i = 1, sample do
+        local b = bc:byte(i)
+        if not unique[b] then
+            unique[b] = true
+            count = count + 1
+        end
+    end
+    if count > sample * 0.85 then return "HighEntropy" end
+    return nil
+end
+
+local junkValueNames = {
+    OriginalSize = true,
+    OriginalPosition = true,
+    AvatarPartScaleType = true
+}
+
+-- ============== CONTAINER LIST (v19 fixed) ==============
+
+local function getContainers()
+    local list = {}
+    local function tryAdd(svc)
+        pcall(function()
+            local s = game:GetService(svc)
+            if s then list[#list + 1] = s end
+        end)
+    end
+    if not CFG.skipWorkspace then tryAdd("Workspace") end
+    tryAdd("ReplicatedStorage")
+    tryAdd("ReplicatedFirst")
+    tryAdd("StarterGui")
+    tryAdd("StarterPack")
+    tryAdd("StarterPlayer")
+    tryAdd("Lighting")
+    tryAdd("SoundService")
+    tryAdd("Teams")
+    tryAdd("Players")
+    tryAdd("RobloxReplicatedStorage")
+    -- NOTE: ServerScriptService / ServerStorage removed — client-empty, waste of cycles
+
+    pcall(function()
+        if LocalPlayer:FindFirstChild("PlayerScripts") then
+            list[#list + 1] = LocalPlayer.PlayerScripts
+        end
+    end)
+    pcall(function()
+        if LocalPlayer:FindFirstChild("PlayerGui") then
+            list[#list + 1] = LocalPlayer.PlayerGui
+        end
+    end)
+    if CFG.scanBackpack then
+        pcall(function()
+            if LocalPlayer:FindFirstChild("Backpack") then
+                list[#list + 1] = LocalPlayer.Backpack
+            end
+        end)
+    end
+    if CFG.scanCoreGui then
+        tryAdd("CoreGui")
+        tryAdd("CorePackages")
+    end
+    return list
+end
+
+-- ============== SCRIPT ENTRY / CLASSIFY ==============
 
 local function classifyScript(cls)
-    if cls == "Script" then
-        return "Script"
-    elseif cls == "LocalScript" then
-        return "LocalScript"
-    elseif cls == "ModuleScript" then
-        return "ModuleScript"
-    elseif cls == "CoreScript" then
-        return "CoreScript"
-    else
-        return "Dynamic"
-    end
+    if cls == "Script" then return "Script"
+    elseif cls == "LocalScript" then return "LocalScript"
+    elseif cls == "ModuleScript" then return "ModuleScript"
+    elseif cls == "CoreScript" then return "CoreScript"
+    elseif cls == "GCFunction" then return "GCFunction"
+    else return "Dynamic" end
 end
 
-local function addScriptEntry(path, name, className, inst)
+local function addScriptEntry(path, name, className, inst, scriptTypeOverride)
     local hash = quickHash(path .. "|" .. className)
     if State.hashes[hash] then
         State.stats.deduped = State.stats.deduped + 1
         return false
     end
     State.hashes[hash] = true
-    local scriptType = classifyScript(className)
+    local scriptType = scriptTypeOverride or classifyScript(className)
     State.scriptTypes[scriptType] = (State.scriptTypes[scriptType] or 0) + 1
     table.insert(State.results, {
         path = path,
@@ -671,11 +710,14 @@ local function addScriptEntry(path, name, className, inst)
         source = "",
         bytecode = "",
         size = 0,
-        status = "PENDING"
+        status = "PENDING",
+        obfuscator = nil,
     })
     State.stats.total = #State.results
     return true
 end
+
+-- ============== UNIFIED WALK ==============
 
 local function unifiedWalk()
     State.results = {}
@@ -683,11 +725,12 @@ local function unifiedWalk()
     State.remotes = {events = {}, functions = {}, bindables = {}, bindableFuncs = {}}
     State.objects = {prompts = {}, clickDetectors = {}, humanoids = {}, spawns = {}, values = {}, players = {}, tools = {}}
     State.assets  = {sounds = {}, animations = {}}
-    State.scriptTypes = {Script = 0, LocalScript = 0, ModuleScript = 0, CoreScript = 0, Dynamic = 0}
+    State.scriptTypes = {Script = 0, LocalScript = 0, ModuleScript = 0, CoreScript = 0, Dynamic = 0, GCFunction = 0}
     State.stats.instancesWalked = 0
     State.stats.containersFailed = 0
     State.stats.total = 0
     State.stats.execDiscovered = 0
+    State.stats.gcDiscovered = 0
 
     local remoteHashes = {}
     local valueHashes = {}
@@ -695,7 +738,6 @@ local function unifiedWalk()
 
     local budget = CFG.frameBudgetMS / 1000
     local frameStart = os.clock()
-
     local yieldCounter = 0
     local function maybeYield()
         yieldCounter = yieldCounter + 1
@@ -706,11 +748,12 @@ local function unifiedWalk()
         end
     end
 
+    local wsSvc = game:GetService("Workspace")
+
     for _, container in ipairs(getContainers()) do
         if not State.scanning then break end
-        local isWorkspace = container == game:GetService("Workspace")
+        local isWorkspace = container == wsSvc
         local ok, err = pcall(function()
-            -- v18.2: depth-limited stack for Workspace (prevents descending into 50k+ car parts)
             local stack = {{node = container, depth = 0}}
             while #stack > 0 do
                 if not State.scanning then return end
@@ -719,7 +762,6 @@ local function unifiedWalk()
                 local item = table.remove(stack)
                 local node = item.node
                 local depth = item.depth
-                -- v18.2: skip descending into Workspace if depth limit exceeded
                 if isWorkspace and CFG.wsDepthLimit > 0 and depth >= CFG.wsDepthLimit then
                     maybeYield()
                     continue
@@ -738,7 +780,6 @@ local function unifiedWalk()
                             if okPath then
                                 addScriptEntry(path, inst.Name, cls, inst)
                             end
-
                         elseif cls == "RemoteEvent" then
                             local okP, p = pcall(inst.GetFullName, inst)
                             if okP and not remoteHashes[p] then
@@ -763,7 +804,6 @@ local function unifiedWalk()
                                 remoteHashes[p] = true
                                 table.insert(State.remotes.bindableFuncs, {path = p, name = inst.Name})
                             end
-
                         elseif cls == "ProximityPrompt" then
                             local okP, p = pcall(inst.GetFullName, inst)
                             if okP and not objHashes[p] then
@@ -783,7 +823,6 @@ local function unifiedWalk()
                                 local okPos, pos = pcall(function() return tostring(inst.Position) end)
                                 table.insert(State.objects.spawns, {path = p, pos = okPos and pos or "?"})
                             end
-
                         elseif cls == "Tool" then
                             local okP, p = pcall(inst.GetFullName, inst)
                             if okP and not objHashes[p] then
@@ -793,7 +832,6 @@ local function unifiedWalk()
                                 table.insert(State.objects.tools, {path = p, name = inst.Name, tip = tip})
                             end
                             table.insert(stack, {node = inst, depth = depth + 1})
-
                         elseif cls == "IntValue" or cls == "NumberValue" or cls == "StringValue"
                             or cls == "BoolValue" or cls == "ObjectValue" then
                             if not junkValueNames[inst.Name] then
@@ -805,7 +843,6 @@ local function unifiedWalk()
                                     table.insert(State.objects.values, entry)
                                 end
                             end
-
                         elseif cls == "Sound" then
                             local okP, p = pcall(inst.GetFullName, inst)
                             if okP and not objHashes[p] then
@@ -822,7 +859,6 @@ local function unifiedWalk()
                                 pcall(function() id = tostring(inst.AnimationId) end)
                                 table.insert(State.assets.animations, {path = p, id = id})
                             end
-
                         elseif cls == "Model" then
                             local plr = Players:GetPlayerFromCharacter(inst)
                             if plr then
@@ -865,7 +901,6 @@ local function unifiedWalk()
                         else
                             table.insert(stack, {node = inst, depth = depth + 1})
                         end
-
                         maybeYield()
                     end
                 end
@@ -882,21 +917,18 @@ local function unifiedWalk()
     State.stats.total = #State.results
 end
 
--- ============== v18 NEW: EXECUTOR SCRIPT DISCOVERY ==============
--- Catches scripts NOT in the instance tree: dynamically loaded,
--- injected, required at runtime, loadstring'd, etc.
+-- ============== EXECUTOR DISCOVERY (v19 fixed) ==============
 
 local function discoverExecutorScripts()
     if not CFG.useExecDiscovery then return end
     local before = #State.results
 
-    -- getscripts() — returns ALL script instances including ones not in tree
     if getscripts then
         pcall(function()
-            local allScripts = getscripts()
-            if type(allScripts) == "table" then
+            local all = getscripts()
+            if type(all) == "table" then
                 local discCount = 0
-                for _, s in ipairs(allScripts) do
+                for _, s in ipairs(all) do
                     if not State.scanning then break end
                     discCount = discCount + 1
                     if discCount % 25 == 0 then task.wait() end
@@ -904,11 +936,8 @@ local function discoverExecutorScripts()
                         local okPath, path = pcall(s.GetFullName, s)
                         if okPath then
                             local cls = s.ClassName
-                            -- mark as Dynamic if it's not in the normal tree (no parent in game services)
                             local inTree = false
-                            pcall(function()
-                                inTree = s:IsDescendantOf(game)
-                            end)
+                            pcall(function() inTree = s:IsDescendantOf(game) end)
                             if not inTree then
                                 path = "[DYNAMIC] " .. path
                                 cls = "Dynamic"
@@ -921,16 +950,15 @@ local function discoverExecutorScripts()
         end)
     end
 
-    -- getloadedModules() — returns loaded ModuleScripts
     if getloadedModules then
         pcall(function()
-            local modules = getloadedModules()
-            if type(modules) == "table" then
-                local modCount = 0
-                for _, m in ipairs(modules) do
+            local mods = getloadedModules()
+            if type(mods) == "table" then
+                local n = 0
+                for _, m in ipairs(mods) do
                     if not State.scanning then break end
-                    modCount = modCount + 1
-                    if modCount % 25 == 0 then task.wait() end
+                    n = n + 1
+                    if n % 25 == 0 then task.wait() end
                     if typeof(m) == "Instance" then
                         local okPath, path = pcall(m.GetFullName, m)
                         if okPath then
@@ -947,37 +975,56 @@ local function discoverExecutorScripts()
         end)
     end
 
-    -- getrunningScripts() — returns running script threads
+    -- v19 FIX: proper thread handling
     if getrunningScripts then
         pcall(function()
             local running = getrunningScripts()
-            if type(running) == "table" then
-                for idx, r in ipairs(running) do
-                    if not State.scanning then break end
-                    if idx % 25 == 0 then task.wait() end
-                    -- running scripts may be thread objects or instances
-                    local name = "?"
-                    local path = "[RUNNING-" .. idx .. "]"
-                    pcall(function()
-                        if typeof(r) == "Instance" then
-                            name = r.Name
-                            local okP, p = pcall(r.GetFullName, r)
-                            if okP then path = "[RUNNING] " .. p end
-                            addScriptEntry(path, name, r.ClassName, r)
-                        elseif type(r) == "table" then
-                            name = r.Name or r.name or "[thread-" .. idx .. "]"
-                            path = "[RUNNING] " .. tostring(name)
-                            -- running thread without an instance — can't grab source easily
-                            table.insert(State.results, {
-                                path = path, name = name, className = "Dynamic",
-                                scriptType = "Dynamic",
-                                inst = nil, source = "", bytecode = "", size = 0,
-                                status = "RUNTIME-THREAD"
-                            })
-                            State.scriptTypes.Dynamic = State.scriptTypes.Dynamic + 1
-                            State.stats.total = #State.results
-                        end
-                    end)
+            if type(running) ~= "table" then return end
+            for idx, r in ipairs(running) do
+                if not State.scanning then break end
+                if idx % 25 == 0 then task.wait() end
+
+                if typeof(r) == "Instance" then
+                    local okPath, path = pcall(r.GetFullName, r)
+                    if okPath then
+                        addScriptEntry("[RUNNING] " .. path, r.Name, r.ClassName, r)
+                    end
+                elseif type(r) == "thread" then
+                    -- v19 FIX: threads are type "thread", not "table"
+                    local info = "?"
+                    if debuginfo then
+                        local ok, i = pcall(debuginfo, r, "s")
+                        if ok and i then info = tostring(i) end
+                    end
+                    local path = "[THREAD] " .. info
+                    local h = quickHash(path .. "|GCFunction")
+                    if not State.hashes[h] then
+                        State.hashes[h] = true
+                        table.insert(State.results, {
+                            path = path, name = "thread", className = "GCFunction",
+                            scriptType = "GCFunction",
+                            inst = nil, source = "", bytecode = "", size = 0,
+                            status = "RUNTIME-THREAD"
+                        })
+                        State.scriptTypes.GCFunction = State.scriptTypes.GCFunction + 1
+                        State.stats.total = #State.results
+                    end
+                elseif type(r) == "table" then
+                    -- some executors wrap threads in tables with .Name
+                    local name = r.Name or r.name or ("[thread-" .. idx .. "]")
+                    local path = "[RUNNING] " .. tostring(name)
+                    local h = quickHash(path .. "|GCFunction")
+                    if not State.hashes[h] then
+                        State.hashes[h] = true
+                        table.insert(State.results, {
+                            path = path, name = name, className = "GCFunction",
+                            scriptType = "GCFunction",
+                            inst = nil, source = "", bytecode = "", size = 0,
+                            status = "RUNTIME-THREAD"
+                        })
+                        State.scriptTypes.GCFunction = State.scriptTypes.GCFunction + 1
+                        State.stats.total = #State.results
+                    end
                 end
             end
         end)
@@ -985,26 +1032,116 @@ local function discoverExecutorScripts()
 
     State.stats.execDiscovered = #State.results - before
     if State.stats.execDiscovered > 0 then
-        print("[Phantom v18] executor discovery found " .. State.stats.execDiscovered .. " additional scripts")
+        print("[Phantom v19] executor discovery found " .. State.stats.execDiscovered .. " additional scripts")
     end
 end
 
--- ============== SOURCE GRAB + DECOMPILE ==============
+-- ============== v19 NEW: GETGC WALK ==============
+
+local function gcWalk()
+    if not CFG.useGcWalk or not getgc then return end
+    local before = #State.results
+    local seenSources = {}
+    local count = 0
+    local capped = 0
+
+    pcall(function()
+        local gc = getgc(true) or getgc()
+        if type(gc) ~= "table" then return end
+        for _, obj in ipairs(gc) do
+            if not State.scanning then break end
+            if capped >= CFG.gcFunctionCap then break end
+            count = count + 1
+            if count % 100 == 0 then task.wait() end
+
+            if type(obj) == "function" and debuginfo then
+                local ok, src = pcall(debuginfo, obj, "s")
+                if ok and src and type(src) == "string" and #src > 0 then
+                    if not seenSources[src] then
+                        seenSources[src] = true
+                        capped = capped + 1
+                        local hash = quickHash("gc|" .. src)
+                        if not State.hashes[hash] then
+                            State.hashes[hash] = true
+                            table.insert(State.results, {
+                                path = "[GC] " .. src,
+                                name = "gc-fn",
+                                className = "GCFunction",
+                                scriptType = "GCFunction",
+                                inst = nil,
+                                fn = obj,
+                                source = "",
+                                bytecode = "",
+                                size = 0,
+                                status = "GC-FUNCTION",
+                            })
+                            State.scriptTypes.GCFunction = State.scriptTypes.GCFunction + 1
+                            State.stats.total = #State.results
+                            table.insert(State.gcFunctions, {fn = obj, source = src})
+                        end
+                    end
+                end
+            end
+        end
+    end)
+
+    State.stats.gcDiscovered = #State.results - before
+    if State.stats.gcDiscovered > 0 then
+        print("[Phantom v19] getgc walk found " .. State.stats.gcDiscovered .. " unique functions")
+    end
+end
+
+-- ============== v19 NEW: GETSENV WALK ==============
+
+local function envWalk()
+    if not CFG.useEnvDump or not getsenv then return end
+    local before = State.stats.envDumped
+    for i, r in ipairs(State.results) do
+        if not State.scanning then break end
+        if i % 50 == 0 then task.wait() end
+        if r.inst and (r.scriptType == "ModuleScript" or r.scriptType == "LocalScript") then
+            local ok, env = pcall(getsenv, r.inst)
+            if ok and type(env) == "table" then
+                local dump = {}
+                local n = 0
+                for k, v in pairs(env) do
+                    n = n + 1
+                    if n > 200 then break end
+                    local vt = type(v)
+                    local repr = vt
+                    if vt == "string" or vt == "number" or vt == "boolean" then
+                        repr = tostring(v):sub(1, 120)
+                    elseif vt == "function" then
+                        repr = "function"
+                    elseif vt == "table" then
+                        repr = "table"
+                    elseif vt == "userdata" then
+                        repr = "userdata"
+                    end
+                    dump[tostring(k)] = repr
+                end
+                r.envDump = dump
+                State.stats.envDumped = State.stats.envDumped + 1
+            end
+        end
+    end
+    print("[Phantom v19] env dumped for " .. (State.stats.envDumped - before) .. " scripts")
+end
+
+-- ============== SOURCE GRAB (v19: garbage filter + obf detection) ==============
 
 local function grabSources()
     State.stats.source = 0
     State.stats.bytecode = 0
     State.stats.needDecomp = 0
     State.stats.failed = 0
-
-    local budget = CFG.frameBudgetMS / 1000
-    local frameStart = os.clock()
+    State.stats.garbageFiltered = 0
+    State.stats.obfuscated = 0
 
     for i, r in ipairs(State.results) do
         if not State.scanning then break end
-        -- v18.2: respect maxScripts cap to prevent freeze on games with 1000+ scripts
         if CFG.maxScripts > 0 and i > CFG.maxScripts then
-            UI:Notify({ Title = "Source cap", Content = "Stopped at " .. CFG.maxScripts .. " scripts (adjustable in Settings)", Time = 3 })
+            UI:Notify({ Title = "Source cap", Content = "Stopped at " .. CFG.maxScripts, Time = 3 })
             break
         end
         local s = r.inst
@@ -1013,11 +1150,17 @@ local function grabSources()
             if getsrc then
                 local ok, src = pcall(getsrc, s)
                 if ok and type(src) == "string" and #src > 0 then
-                    r.source = src
-                    r.size = #src
-                    r.status = "SOURCE"
-                    State.stats.source = State.stats.source + 1
-                    got = true
+                    if CFG.filterGarbage and isGarbageSource(src) then
+                        r.status = "GARBAGE"
+                        State.stats.garbageFiltered = State.stats.garbageFiltered + 1
+                        got = true
+                    else
+                        r.source = src
+                        r.size = #src
+                        r.status = "SOURCE"
+                        State.stats.source = State.stats.source + 1
+                        got = true
+                    end
                 end
             end
             if not got and getscriptbytecode then
@@ -1027,6 +1170,12 @@ local function grabSources()
                     r.status = "BYTECODE"
                     State.stats.bytecode = State.stats.bytecode + 1
                     got = true
+                    local obf = detectObfuscator(bc)
+                    if obf then
+                        r.obfuscator = obf
+                        State.stats.obfuscated = State.stats.obfuscated + 1
+                        table.insert(State.obfuscators, {script = r.path, type = obf})
+                    end
                 end
             end
             if not got then
@@ -1034,19 +1183,20 @@ local function grabSources()
                 State.stats.needDecomp = State.stats.needDecomp + 1
             end
         else
-            if r.status ~= "RUNTIME-THREAD" then
+            if r.status ~= "RUNTIME-THREAD" and r.status ~= "GC-FUNCTION" then
                 r.status = "GONE"
                 State.stats.failed = State.stats.failed + 1
             end
         end
 
-        -- v18.1: yield after EVERY script — getsrc/decompile can block 50-500ms each
         task.wait()
         if i % 50 == 0 then
             UI:Notify({ Title = "Progress", Content = "sources: " .. i .. "/" .. #State.results, Time = 1 })
         end
     end
 end
+
+-- ============== DECOMPILE (v19: parallel option) ==============
 
 local function decompileOne(entry)
     if not decompile then return false end
@@ -1055,11 +1205,21 @@ local function decompileOne(entry)
     for _ = 1, CFG.decompRetries do
         local ok, r = pcall(decompile, inst)
         if ok and type(r) == "string" and #r > 0 then
+            if CFG.filterGarbage and isGarbageSource(r) then
+                entry.status = "GARBAGE"
+                State.stats.garbageFiltered = State.stats.garbageFiltered + 1
+                if State.stats.needDecomp > 0 then
+                    State.stats.needDecomp = State.stats.needDecomp - 1
+                end
+                return true
+            end
             entry.source = r
             entry.size = #r
             entry.status = "SOURCE"
             entry.bytecode = ""
-            State.stats.needDecomp = State.stats.needDecomp - 1
+            if State.stats.needDecomp > 0 then
+                State.stats.needDecomp = State.stats.needDecomp - 1
+            end
             State.stats.source = State.stats.source + 1
             return true
         end
@@ -1075,19 +1235,42 @@ local function decompileAllRemaining()
         end
     end
     if #targets == 0 then return end
-    for i, r in ipairs(targets) do
-        if not State.scanning then break end
-        local success = decompileOne(r)
-        if not success then
-            r.status = "FAILED"
-            State.stats.failed = State.stats.failed + 1
+
+    if CFG.parallelDecompile and task and task.spawn then
+        local queue = {}
+        for _, t in ipairs(targets) do queue[#queue + 1] = t end
+        local active = 0
+        local function processNext()
+            if not State.scanning then return end
+            if #queue == 0 then return end
+            if active >= CFG.parallelCap then return end
+            active = active + 1
+            local r = table.remove(queue, 1)
+            task.spawn(function()
+                local ok = decompileOne(r)
+                if not ok then
+                    r.status = "FAILED"
+                    State.stats.failed = State.stats.failed + 1
+                end
+                active = active - 1
+                processNext()
+            end)
         end
-        -- v18.1: yield after every decompile — decompile can block 100-500ms
-        task.wait()
+        for _ = 1, CFG.parallelCap do processNext() end
+    else
+        for _, r in ipairs(targets) do
+            if not State.scanning then break end
+            local ok = decompileOne(r)
+            if not ok then
+                r.status = "FAILED"
+                State.stats.failed = State.stats.failed + 1
+            end
+            task.wait()
+        end
     end
 end
 
--- ============== SECURITY SCAN (expanded patterns) ==============
+-- ============== SECURITY SCAN ==============
 
 local function scanSecurity()
     State.acDetections = {}
@@ -1146,13 +1329,109 @@ local function scanSecurity()
                 end
             end
         end
-        if si % 25 == 0 then
-            task.wait()
-        end
+        if si % 25 == 0 then task.wait() end
     end
 end
 
--- ============== GENRE DETECT (expanded) ==============
+-- ============== v19 NEW: REMOTE ARG INFERENCE ==============
+
+local function inferRemoteArgs()
+    if not CFG.inferRemoteArgs then return end
+    State.remoteArgPatterns = {}
+
+    local function extractArgs(text, startPos)
+        -- text[startPos] is '(' -- find matching ')'
+        local depth = 0
+        local args = {}
+        local buf = {}
+        local i = startPos
+        local started = false
+        while i <= #text do
+            local c = text:sub(i, i)
+            if c == '(' then
+                depth = depth + 1
+                if depth == 1 then started = true; i = i + 1; continue end
+            elseif c == ')' then
+                depth = depth - 1
+                if depth == 0 then
+                    local s = table.concat(buf):gsub("^%s+", ""):gsub("%s+$", "")
+                    if s ~= "" then table.insert(args, s) end
+                    return args, i
+                end
+            elseif c == ',' and depth == 1 then
+                local s = table.concat(buf):gsub("^%s+", ""):gsub("%s+$", "")
+                if s ~= "" then table.insert(args, s) end
+                buf = {}
+                i = i + 1
+                continue
+            elseif c == '"' or c == "'" then
+                -- consume string
+                local quote = c
+                local j = i + 1
+                buf[#buf + 1] = c
+                while j <= #text do
+                    local cc = text:sub(j, j)
+                    buf[#buf + 1] = cc
+                    if cc == '\\' then
+                        j = j + 1
+                        buf[#buf + 1] = text:sub(j, j)
+                    elseif cc == quote then
+                        i = j
+                        break
+                    end
+                    j = j + 1
+                end
+                i = i + 1
+                continue
+            end
+            if started then buf[#buf + 1] = c end
+            i = i + 1
+        end
+        return args, i
+    end
+
+    for si, r in ipairs(State.results) do
+        if si % 20 == 0 then task.wait() end
+        if r.source and r.status == "SOURCE" then
+            local src = r.source
+            local pos = 1
+            while true do
+                local fStart = src:find(":FireServer%s*%(", pos)
+                local iStart = src:find(":InvokeServer%s*%(", pos)
+                local eStart, method
+                if fStart and (not iStart or fStart < iStart) then
+                    eStart, method = fStart, "FireServer"
+                    pos = fStart + #":FireServer"
+                elseif iStart then
+                    eStart, method = iStart, "InvokeServer"
+                    pos = iStart + #":InvokeServer"
+                else
+                    break
+                end
+                local parenPos = src:find("%(", eStart)
+                if parenPos then
+                    local args = extractArgs(src, parenPos)
+                    -- try to find which remote this call is on
+                    -- scan back up to 200 chars for `:FireServer` receiver name
+                    local before = src:sub(math.max(1, eStart - 200), eStart - 1)
+                    local receiver = before:match("([%w_%.]+)%s*$") or "?"
+                    -- try to find a remote path match in receivers
+                    table.insert(State.remoteArgPatterns, {
+                        script = r.path,
+                        method = method,
+                        receiver = receiver,
+                        args = args,
+                        argCount = #args,
+                    })
+                    pos = parenPos
+                end
+            end
+        end
+    end
+    print("[Phantom v19] inferred " .. #State.remoteArgPatterns .. " remote call patterns")
+end
+
+-- ============== GENRE ==============
 
 local function detectGenre()
     local corpus = ""
@@ -1207,7 +1486,7 @@ local function detectGenre()
     return {name = "Unclassified / Hybrid", confidence = 30, advice = {"no strong genre signature", "run traffic capture to discover the loop"}}
 end
 
--- ============== FINGERPRINT (expanded signals) ==============
+-- ============== FINGERPRINT ==============
 
 local function analyzeFingerprint()
     local fp = {
@@ -1280,15 +1559,31 @@ local function analyzeFingerprint()
         table.insert(fp.risks, "BACKDOOR PATTERNS DETECTED — possible server script injection")
     end
 
-    -- v18 NEW: CoreScript count signal
     if State.scriptTypes.CoreScript > 0 then
         table.insert(fp.signals, State.scriptTypes.CoreScript .. " CoreScripts found (Roblox internal)")
     end
 
-    -- v18 NEW: Dynamic script count signal
     if State.scriptTypes.Dynamic > 0 then
         table.insert(fp.signals, State.scriptTypes.Dynamic .. " dynamically-loaded scripts (not in instance tree)")
         table.insert(fp.risks, "DYNAMIC SCRIPTS PRESENT — runtime-loaded code may bypass static analysis")
+    end
+
+    if State.scriptTypes.GCFunction > 0 then
+        table.insert(fp.signals, State.scriptTypes.GCFunction .. " GC functions found (loadstring'd code)")
+    end
+
+    if #State.obfuscators > 0 then
+        fp.serverAuthSignals = fp.serverAuthSignals + 1
+        local counts = {}
+        for _, o in ipairs(State.obfuscators) do
+            counts[o.type] = (counts[o.type] or 0) + 1
+        end
+        local parts = {}
+        for k, v in pairs(counts) do
+            table.insert(parts, k .. ":" .. v)
+        end
+        table.insert(fp.signals, "obfuscators detected — " .. table.concat(parts, ", "))
+        table.insert(fp.risks, "OBFUSCATED SCRIPTS — decompile unreliable on these")
     end
 
     local score = fp.serverAuthSignals - fp.clientAuthSignals
@@ -1308,13 +1603,11 @@ local function analyzeFingerprint()
     return fp
 end
 
--- ============== EXPORT BUILDER (v18: no truncation, script types) ==============
+-- ============== EXPORT BUILDER (v19: chunked, no freeze) ==============
 
 local function fmtNPC(n)
     local posStr = "?"
-    if n.px then
-        posStr = string.format("%.1f, %.1f, %.1f", n.px, n.py, n.pz)
-    end
+    if n.px then posStr = string.format("%.1f, %.1f, %.1f", n.px, n.py, n.pz) end
     return string.format("%s | HP:%s/%s WS:%s | %s @ %s",
         n.name, tostring(n.hp), tostring(n.mhp), tostring(n.ws), n.path, posStr)
 end
@@ -1329,7 +1622,7 @@ local function buildExport(fp, genre)
     local function add(t) buf[#buf + 1] = t end
 
     add("==========================================")
-    add("  PHANTOM SCANNER v18.1 EXPORT")
+    add("  PHANTOM SCANNER v19.0 EXPORT")
     add("==========================================")
     add("Game: " .. GameName)
     add("Place ID: " .. tostring(PlaceId))
@@ -1337,7 +1630,11 @@ local function buildExport(fp, genre)
     add("Executor: " .. executorInfo)
     add("UI Library: " .. usingLib)
     add("Instances Walked: " .. State.stats.instancesWalked)
-    add("Executor-Discovered Scripts: " .. State.stats.execDiscovered)
+    add("Executor-Discovered: " .. State.stats.execDiscovered)
+    add("GC-Discovered: " .. State.stats.gcDiscovered)
+    add("Env Dumped: " .. State.stats.envDumped)
+    add("Garbage Filtered: " .. State.stats.garbageFiltered)
+    add("Obfuscated: " .. State.stats.obfuscated)
     add("")
 
     add("==================================================")
@@ -1352,9 +1649,7 @@ local function buildExport(fp, genre)
     add("-- RISKS --")
     if #fp.risks > 0 then
         for _, r in ipairs(fp.risks) do add("  ! " .. r) end
-    else
-        add("  none flagged")
-    end
+    else add("  none flagged") end
     add("")
     add("-- TIER APPROACH --")
     for _, rec in ipairs(fp.recommendations) do add("  > " .. rec) end
@@ -1369,40 +1664,38 @@ local function buildExport(fp, genre)
     add("  Values: " .. #State.objects.values .. " | Items: " .. #State.objects.tools)
     add("  Prompts: " .. #State.objects.prompts .. " | Spawns: " .. #State.objects.spawns)
     add("")
-    add("-- SCRIPT TYPES (v18) --")
+    add("-- SCRIPT TYPES (v19) --")
     add("  Script (server): " .. State.scriptTypes.Script)
     add("  LocalScript (client): " .. State.scriptTypes.LocalScript)
     add("  ModuleScript (shared): " .. State.scriptTypes.ModuleScript)
     add("  CoreScript (Roblox internal): " .. State.scriptTypes.CoreScript)
     add("  Dynamic (runtime-loaded): " .. State.scriptTypes.Dynamic)
+    add("  GCFunction (loadstring'd): " .. State.scriptTypes.GCFunction)
     add("")
 
     add("========== SECURITY ==========")
     add("--- Anti-Cheat Patterns (" .. #State.acDetections .. ") ---")
     for i, d in ipairs(State.acDetections) do
-        if i > 100 then
-            add("  ...more")
-            break
-        end
+        if i > 100 then add("  ...more"); break end
         add("  " .. d.script .. " [line " .. d.line .. "] (" .. d.pattern .. "): " .. d.text)
     end
     add("")
     add("--- Backdoor/Loadstring (" .. #State.bdDetections .. ") ---")
     for i, d in ipairs(State.bdDetections) do
-        if i > 100 then
-            add("  ...more")
-            break
-        end
+        if i > 100 then add("  ...more"); break end
         add("  " .. d.script .. " [line " .. d.line .. "] (" .. d.pattern .. "): " .. d.text)
     end
     add("")
     add("--- Webhooks (" .. #State.webhookHits .. ") ---")
     for i, d in ipairs(State.webhookHits) do
-        if i > 50 then
-            add("  ...more")
-            break
-        end
+        if i > 50 then add("  ...more"); break end
         add("  " .. d.script .. " [line " .. d.line .. "]: " .. d.text)
+    end
+    add("")
+    add("--- Obfuscators (" .. #State.obfuscators .. ") ---")
+    for i, o in ipairs(State.obfuscators) do
+        if i > 50 then add("  ...more"); break end
+        add("  " .. o.script .. " -> " .. o.type)
     end
     add("")
 
@@ -1422,6 +1715,14 @@ local function buildExport(fp, genre)
     add("")
     add("--- BindableFunctions (" .. #State.remotes.bindableFuncs .. ") ---")
     for _, b in ipairs(State.remotes.bindableFuncs) do add(b.path) end
+    add("")
+
+    add("========== REMOTE CALL PATTERNS (inferred) ==========")
+    for i, p in ipairs(State.remoteArgPatterns) do
+        if i > 200 then add("  ...more"); break end
+        add(string.format("[%s] %s.%s | args: %d | %s",
+            p.script, p.receiver, p.method, p.argCount, table.concat(p.args, ", "):sub(1, 200)))
+    end
     add("")
 
     add("========== OBJECTS ==========")
@@ -1458,13 +1759,13 @@ local function buildExport(fp, genre)
 
     add("========== SCRIPT SOURCES ==========")
     add("Total: " .. State.stats.total .. " | SOURCE:" .. State.stats.source .. " BYTECODE:" .. State.stats.bytecode .. " FAILED:" .. State.stats.failed)
-    add("Types: Script=" .. State.scriptTypes.Script .. " LocalScript=" .. State.scriptTypes.LocalScript .. " ModuleScript=" .. State.scriptTypes.ModuleScript .. " CoreScript=" .. State.scriptTypes.CoreScript .. " Dynamic=" .. State.scriptTypes.Dynamic)
+    add("Types: Script=" .. State.scriptTypes.Script .. " Local=" .. State.scriptTypes.LocalScript .. " Module=" .. State.scriptTypes.ModuleScript .. " Core=" .. State.scriptTypes.CoreScript .. " Dynamic=" .. State.scriptTypes.Dynamic .. " GC=" .. State.scriptTypes.GCFunction)
     add("")
-    -- v18: NO TRUNCATION — list every single script
     for i, r in ipairs(State.results) do
+        if i % 3 == 0 then task.wait() end
         add("--------------------------------------------------")
         add("[" .. i .. "/" .. State.stats.total .. "] " .. r.className .. " (" .. (r.scriptType or "?") .. ") | " .. r.path)
-        add("STATUS: " .. r.status .. " | SIZE: " .. r.size)
+        add("STATUS: " .. r.status .. " | SIZE: " .. r.size .. (r.obfuscator and (" | OBF: " .. r.obfuscator) or ""))
         add("--------------------------------------------------")
         if r.status == "SOURCE" and #r.source > 0 then
             local src = r.source
@@ -1479,36 +1780,103 @@ local function buildExport(fp, genre)
             end
             add("-- BYTECODE:")
             add(bc)
+        elseif r.status == "GARBAGE" then
+            add("-- garbage source (filtered)")
         elseif r.status == "FAILED" then
             add("-- decompile failed")
         elseif r.status == "GONE" then
             add("-- script destroyed")
         elseif r.status == "RUNTIME-THREAD" then
-            add("-- runtime thread (no instance — source not grabbable via getsrc/decompile)")
+            add("-- runtime thread (no instance)")
+        elseif r.status == "GC-FUNCTION" then
+            add("-- gc function (loadstring'd, no instance)")
         else
             add("-- no data")
         end
         add("")
-        if i % 5 == 0 then
-            task.wait()
-        end
     end
 
     add("==========================================")
-    add("  END OF EXPORT — PHANTOM v18.1")
+    add("  END OF EXPORT — PHANTOM v19.0")
     add("==========================================")
 
-    return table.concat(buf, "\n")
+    -- chunked concat
+    local chunks = {}
+    local chunkSize = 500
+    for i = 1, #buf, chunkSize do
+        local part = {}
+        for j = i, math.min(i + chunkSize - 1, #buf) do
+            part[#part + 1] = buf[j]
+        end
+        chunks[#chunks + 1] = table.concat(part, "\n")
+        if i % (chunkSize * 4) == 0 then task.wait() end
+    end
+    return table.concat(chunks, "\n")
 end
 
--- ============== REMOTE SPY ==============
+-- ============== v19 NEW: JSON EXPORT ==============
+
+local function buildJson(fp, genre)
+    local out = {
+        game = {name = GameName, placeId = PlaceId},
+        date = os.date("%Y-%m-%d %H:%M:%S"),
+        executor = executorInfo,
+        tier = fp,
+        genre = genre,
+        stats = State.stats,
+        scriptTypes = State.scriptTypes,
+        remotes = {
+            events = State.remotes.events,
+            functions = State.remotes.functions,
+            bindables = State.remotes.bindables,
+            bindableFuncs = State.remotes.bindableFuncs,
+        },
+        remoteArgPatterns = State.remoteArgPatterns,
+        objects = State.objects,
+        assets = State.assets,
+        obfuscators = State.obfuscators,
+        security = {
+            acDetections = State.acDetections,
+            bdDetections = State.bdDetections,
+            webhookHits = State.webhookHits,
+            requireMap = State.requireMap,
+        },
+        scripts = {},
+    }
+    for _, r in ipairs(State.results) do
+        table.insert(out.scripts, {
+            path = r.path,
+            name = r.name,
+            className = r.className,
+            scriptType = r.scriptType,
+            status = r.status,
+            size = r.size,
+            obfuscator = r.obfuscator,
+            source = r.status == "SOURCE" and r.source:sub(1, CFG.maxSourceChars) or nil,
+            bytecode = r.status == "BYTECODE" and r.bytecode:sub(1, CFG.maxBytecodeDump) or nil,
+            envDump = r.envDump,
+        })
+        task.wait()
+    end
+    local ok, encoded = pcall(function() return HttpService:JSONEncode(out) end)
+    if ok then return encoded end
+    return nil
+end
+
+-- ============== v19 SPY: __namecall + __index + __newindex + require ==============
 
 local Spy = {
     enabled = false,
     log = {},
+    propLog = {},
     maxLog = 200,
+    maxPropLog = 200,
     hookInstalled = false,
     originalNamecall = nil,
+    originalIndex = nil,
+    originalNewindex = nil,
+    requireHooked = false,
+    originalRequire = nil,
 }
 
 local function spyFormat(entry)
@@ -1536,20 +1904,25 @@ end
 
 local function spyPush(entry)
     table.insert(Spy.log, entry)
-    if #Spy.log > Spy.maxLog then
-        table.remove(Spy.log, 1)
-    end
+    if #Spy.log > Spy.maxLog then table.remove(Spy.log, 1) end
+end
+
+local function propPush(entry)
+    table.insert(Spy.propLog, entry)
+    if #Spy.propLog > Spy.maxPropLog then table.remove(Spy.propLog, 1) end
 end
 
 local function installSpyHook()
-    if Spy.hookInstalled then return end
+    if Spy.hookInstalled then return true end
     if not hookmetamethod or not getrawmetatable or not setreadonly or not getnamecallmethod then
-        warn("[Phantom Spy] executor missing hookmetamethod/getrawmetatable/setreadonly/getnamecallmethod")
+        warn("[Phantom Spy] executor missing metamethod hooks")
         return false
     end
 
     local mt = getrawmetatable(game)
-    local original = mt.__namecall
+    local origNamecall = mt.__namecall
+    local origIndex = mt.__index
+    local origNewindex = mt.__newindex
     setreadonly(mt, false)
     mt.__namecall = function(self, ...)
         local method = getnamecallmethod()
@@ -1569,30 +1942,88 @@ local function installSpyHook()
                 })
             end
         end
-        return original(self, ...)
+        return origNamecall(self, ...)
+    end
+    if origIndex then
+        mt.__index = function(self, key)
+            local r = origIndex(self, key)
+            if Spy.enabled and typeof(self) == "Instance" then
+                -- only log for ValueBase property reads on values
+                pcall(function()
+                    if self:IsA("ValueBase") and key == "Value" then
+                        propPush({time = os.date("%H:%M:%S"), kind = "READ", path = self:GetFullName(), key = key, value = tostring(r):sub(1, 60)})
+                    end
+                end)
+            end
+            return r
+        end
+    end
+    if origNewindex then
+        mt.__newindex = function(self, key, val)
+            if Spy.enabled and typeof(self) == "Instance" then
+                pcall(function()
+                    if self:IsA("ValueBase") and key == "Value" then
+                        propPush({time = os.date("%H:%M:%S"), kind = "WRITE", path = self:GetFullName(), key = key, value = tostring(val):sub(1, 60)})
+                    elseif self:IsA("Humanoid") and (key == "WalkSpeed" or key == "JumpPower" or key == "HipHeight") then
+                        propPush({time = os.date("%H:%M:%S"), kind = "WRITE", path = self:GetFullName(), key = key, value = tostring(val):sub(1, 60)})
+                    end
+                end)
+            end
+            return origNewindex(self, key, val)
+        end
     end
     setreadonly(mt, true)
+
+    Spy.originalNamecall = origNamecall
+    Spy.originalIndex = origIndex
+    Spy.originalNewindex = origNewindex
     Spy.hookInstalled = true
-    Spy.originalNamecall = original
     return true
+end
+
+local function installRequireHook()
+    if Spy.requireHooked then return end
+    if not hookfunction then return end
+    local ok, err = pcall(function()
+        local rfn = getgenv().require or require
+        if not rfn then return end
+        Spy.originalRequire = rfn
+        local hooked = hookfunction(rfn, function(mod)
+            if Spy.enabled then
+                local path = "?"
+                pcall(function() path = typeof(mod) == "Instance" and mod:GetFullName() or tostring(mod) end)
+                spyPush({time = os.date("%H:%M:%S"), remote = path, method = "require", args = {}})
+            end
+            return Spy.originalRequire(mod)
+        end)
+        getgenv().require = hooked
+        Spy.requireHooked = true
+    end)
+    if not ok then warn("[Phantom Spy] require hook failed: " .. tostring(err)) end
 end
 
 local function uninstallSpyHook()
     if not Spy.hookInstalled then return end
-    if getrawmetatable and setreadonly and Spy.originalNamecall then
+    if getrawmetatable and setreadonly then
         local mt = getrawmetatable(game)
         setreadonly(mt, false)
-        mt.__namecall = Spy.originalNamecall
+        if Spy.originalNamecall then mt.__namecall = Spy.originalNamecall end
+        if Spy.originalIndex then mt.__index = Spy.originalIndex end
+        if Spy.originalNewindex then mt.__newindex = Spy.originalNewindex end
         setreadonly(mt, true)
     end
     Spy.hookInstalled = false
     Spy.originalNamecall = nil
+    Spy.originalIndex = nil
+    Spy.originalNewindex = nil
 end
 
 local function spyEnable()
     if not installSpyHook() then return false end
+    installRequireHook()
     Spy.enabled = true
     Spy.log = {}
+    Spy.propLog = {}
     return true
 end
 
@@ -1603,19 +2034,20 @@ end
 local function spyGetText()
     if #Spy.log == 0 then return "no remote calls captured yet" end
     local lines = {}
-    for _, e in ipairs(Spy.log) do
-        table.insert(lines, spyFormat(e))
+    for _, e in ipairs(Spy.log) do table.insert(lines, spyFormat(e)) end
+    return table.concat(lines, "\n")
+end
+
+local function propGetText()
+    if #Spy.propLog == 0 then return "no property writes captured yet" end
+    local lines = {}
+    for _, e in ipairs(Spy.propLog) do
+        table.insert(lines, string.format("[%s] %s %s.%s = %s", e.time, e.kind, e.path, e.key, e.value))
     end
     return table.concat(lines, "\n")
 end
 
-local function spyCopyLog()
-    if not setclipboard then return false end
-    setclipboard(spyGetText())
-    return true
-end
-
--- ============== SCRIPT BROWSER HELPERS ==============
+-- ============== SCRIPT HELPERS ==============
 
 local function getScriptPathList()
     local list = {}
@@ -1638,52 +2070,48 @@ end
 
 local function getRemotePathList()
     local list = {}
-    for _, e in ipairs(State.remotes.events) do
-        table.insert(list, "[E] " .. e.path)
-    end
-    for _, f in ipairs(State.remotes.functions) do
-        table.insert(list, "[F] " .. f.path)
-    end
+    for _, e in ipairs(State.remotes.events) do table.insert(list, "[E] " .. e.path) end
+    for _, f in ipairs(State.remotes.functions) do table.insert(list, "[F] " .. f.path) end
     return list
 end
 
 local function getObjectList(kind)
     if kind == "npcs" then
-        local list = {}
+        local l = {}
         for _, n in ipairs(State.objects.humanoids) do
-            table.insert(list, string.format("%s | HP:%s/%s | %s", n.name, tostring(n.hp), tostring(n.mhp), n.path))
+            table.insert(l, string.format("%s | HP:%s/%s | %s", n.name, tostring(n.hp), tostring(n.mhp), n.path))
         end
-        return list
+        return l
     elseif kind == "players" then
-        local list = {}
+        local l = {}
         for _, p in ipairs(State.objects.players) do
-            table.insert(list, string.format("%s (%s) | HP:%s/%s", p.name, p.displayName, tostring(p.hp), tostring(p.mhp)))
+            table.insert(l, string.format("%s (%s) | HP:%s/%s", p.name, p.displayName, tostring(p.hp), tostring(p.mhp)))
         end
-        return list
+        return l
     elseif kind == "values" then
-        local list = {}
+        local l = {}
         for _, v in ipairs(State.objects.values) do
-            table.insert(list, string.format("[%s] %s = %s", v.class, v.path, tostring(v.val or "?")))
+            table.insert(l, string.format("[%s] %s = %s", v.class, v.path, tostring(v.val or "?")))
         end
-        return list
+        return l
     elseif kind == "tools" then
-        local list = {}
+        local l = {}
         for _, t in ipairs(State.objects.tools) do
-            table.insert(list, t.path .. (t.tip ~= "" and (" | " .. t.tip) or ""))
+            table.insert(l, t.path .. (t.tip ~= "" and (" | " .. t.tip) or ""))
         end
-        return list
+        return l
     elseif kind == "prompts" then
-        local list = {}
-        for _, p in ipairs(State.objects.prompts) do table.insert(list, p.path) end
-        return list
+        local l = {}
+        for _, p in ipairs(State.objects.prompts) do table.insert(l, p.path) end
+        return l
     elseif kind == "clicks" then
-        local list = {}
-        for _, c in ipairs(State.objects.clickDetectors) do table.insert(list, c.path) end
-        return list
+        local l = {}
+        for _, c in ipairs(State.objects.clickDetectors) do table.insert(l, c.path) end
+        return l
     elseif kind == "spawns" then
-        local list = {}
-        for _, s in ipairs(State.objects.spawns) do table.insert(list, s.path .. " @ " .. s.pos) end
-        return list
+        local l = {}
+        for _, s in ipairs(State.objects.spawns) do table.insert(l, s.path .. " @ " .. s.pos) end
+        return l
     end
     return {}
 end
@@ -1694,11 +2122,11 @@ local function copyText(text)
         return false
     end
     setclipboard(text)
-    UI:Notify({ Title = "Copied", Content = #text .. " chars on clipboard", Time = 2 })
+    UI:Notify({ Title = "Copied", Content = #text .. " chars", Time = 2 })
     return true
 end
 
--- ============== SCAN STAGE RUNNERS ==============
+-- ============== STAGE RUNNERS ==============
 
 local function runStage(name, fn, doneMsg)
     if State.scanning then
@@ -1714,47 +2142,60 @@ local function runStage(name, fn, doneMsg)
             UI:Notify({ Title = "Done", Content = doneMsg, Time = 3 })
         else
             UI:Notify({ Title = "Error", Content = tostring(err):sub(1, 100), Time = 5 })
-            warn("[Phantom] " .. name .. " error: " .. tostring(err))
+            warn("[Phantom] " .. name .. " error: " .. tostring(err) .. "\n" .. debug.traceback())
         end
     end)
 end
 
 local function stageWalkOnly()
-    UI:Notify({ Title = "Walking", Content = "Scanning containers + executor discovery...", Time = 2 })
     unifiedWalk()
-    if CFG.useExecDiscovery then
-        UI:Notify({ Title = "Discovery", Content = "Running executor script discovery...", Time = 2 })
-        discoverExecutorScripts()
-    end
+    if CFG.useExecDiscovery then discoverExecutorScripts() end
+    if CFG.useGcWalk then gcWalk() end
     State.lastScan = os.time()
-    print("[Phantom v18.1] walk complete: " .. State.stats.total .. " scripts, " .. (#State.remotes.events + #State.remotes.functions) .. " remotes, " .. State.stats.execDiscovered .. " exec-discovered")
+    print("[Phantom v19] walk: " .. State.stats.total .. " scripts, gc:" .. State.stats.gcDiscovered .. ", exec:" .. State.stats.execDiscovered)
 end
 
 local function stageGrabSources()
     if #State.results == 0 then
-        UI:Notify({ Title = "Walk first", Content = "No scripts in memory — run Walk first", Time = 3 })
+        UI:Notify({ Title = "Walk first", Content = "No scripts in memory", Time = 3 })
         return
     end
     grabSources()
-    print("[Phantom v18] sources grabbed: " .. State.stats.source .. " src, " .. State.stats.bytecode .. " bc")
+    print("[Phantom v19] sources: " .. State.stats.source .. " src, " .. State.stats.bytecode .. " bc, " .. State.stats.garbageFiltered .. " garbage, " .. State.stats.obfuscated .. " obf")
+end
+
+local function stageEnvDump()
+    if #State.results == 0 then
+        UI:Notify({ Title = "Walk first", Content = "No scripts", Time = 3 })
+        return
+    end
+    envWalk()
 end
 
 local function stageDecompileFailed()
     if #State.results == 0 then
-        UI:Notify({ Title = "Walk first", Content = "No scripts in memory", Time = 3 })
+        UI:Notify({ Title = "Walk first", Content = "No scripts", Time = 3 })
         return
     end
     decompileAllRemaining()
-    print("[Phantom v18] decompile retry done")
+    print("[Phantom v19] decompile retry done")
 end
 
 local function stageSecurity()
     if #State.results == 0 then
-        UI:Notify({ Title = "Walk first", Content = "No scripts in memory", Time = 3 })
+        UI:Notify({ Title = "Walk first", Content = "No scripts", Time = 3 })
         return
     end
     scanSecurity()
-    print("[Phantom v18] security scan: " .. #State.acDetections .. " AC, " .. #State.bdDetections .. " backdoor, " .. #State.webhookHits .. " webhook")
+    print("[Phantom v19] security: " .. #State.acDetections .. " AC, " .. #State.bdDetections .. " bd, " .. #State.webhookHits .. " wh")
+end
+
+local function stageRemoteInfer()
+    if #State.results == 0 then
+        UI:Notify({ Title = "Walk first", Content = "No scripts", Time = 3 })
+        return
+    end
+    inferRemoteArgs()
 end
 
 local function stageAnalyze()
@@ -1762,38 +2203,55 @@ local function stageAnalyze()
     local fp = analyzeFingerprint()
     State.lastGenre = genre
     State.lastFingerprint = fp
-    print("[Phantom v18] analysis: " .. fp.tier .. " / " .. genre.name)
+    print("[Phantom v19] analysis: " .. fp.tier .. " / " .. genre.name)
 end
 
 local function stageExport()
+    if #State.results == 0 then
+        UI:Notify({ Title = "Nothing", Content = "Walk first", Time = 3 })
+        return
+    end
     if not State.lastFingerprint then stageAnalyze() end
     local export = buildExport(State.lastFingerprint, State.lastGenre)
     State.lastExport = export
-    local path = attemptSave(export)
+    local path = attemptSave(export, EXPORT_FILENAME)
     if path then
         SAVED_PATH = path
-        UI:Notify({ Title = "Saved", Content = path, Time = 4 })
+        UI:Notify({ Title = "Saved .txt", Content = path, Time = 4 })
     else
-        UI:Notify({ Title = "Save failed", Content = "Check F9 — all writes failed", Time = 4 })
+        UI:Notify({ Title = "Save failed", Content = "Check F9", Time = 4 })
+    end
+    if CFG.saveJson and HttpService then
+        local json = buildJson(State.lastFingerprint, State.lastGenre)
+        if json then
+            State.lastJson = json
+            local jpath = attemptSave(json, JSON_FILENAME)
+            if jpath then
+                SAVED_JSON = jpath
+                UI:Notify({ Title = "Saved .json", Content = jpath, Time = 4 })
+            end
+        end
     end
 end
 
 local function stageFullScan()
-    UI:Notify({ Title = "Full Scan", Content = "Stage 1/6: Deep walk...", Time = 2 })
+    UI:Notify({ Title = "Full Scan", Content = "1/8: Walk...", Time = 2 })
     unifiedWalk()
-    if CFG.useExecDiscovery then
-        UI:Notify({ Title = "Full Scan", Content = "Stage 1b: Executor discovery...", Time = 2 })
-        discoverExecutorScripts()
-    end
-    UI:Notify({ Title = "Full Scan", Content = "Stage 2/6: Grabbing sources (" .. #State.results .. " scripts)...", Time = 2 })
+    if CFG.useExecDiscovery then discoverExecutorScripts() end
+    if CFG.useGcWalk then gcWalk() end
+    UI:Notify({ Title = "Full Scan", Content = "2/8: Sources...", Time = 2 })
     grabSources()
-    UI:Notify({ Title = "Full Scan", Content = "Stage 3/6: Decompiling failed...", Time = 2 })
+    UI:Notify({ Title = "Full Scan", Content = "3/8: Decompile...", Time = 2 })
     decompileAllRemaining()
-    UI:Notify({ Title = "Full Scan", Content = "Stage 4/6: Security scan...", Time = 2 })
+    UI:Notify({ Title = "Full Scan", Content = "4/8: Env dump...", Time = 2 })
+    envWalk()
+    UI:Notify({ Title = "Full Scan", Content = "5/8: Security...", Time = 2 })
     scanSecurity()
-    UI:Notify({ Title = "Full Scan", Content = "Stage 5/6: Tier + genre analysis...", Time = 2 })
+    UI:Notify({ Title = "Full Scan", Content = "6/8: Remote inference...", Time = 2 })
+    inferRemoteArgs()
+    UI:Notify({ Title = "Full Scan", Content = "7/8: Analysis...", Time = 2 })
     stageAnalyze()
-    UI:Notify({ Title = "Full Scan", Content = "Stage 6/6: Building export...", Time = 2 })
+    UI:Notify({ Title = "Full Scan", Content = "8/8: Export...", Time = 2 })
     stageExport()
     State.lastScan = os.time()
 end
@@ -1801,12 +2259,12 @@ end
 -- ============== UI BUILD ==============
 
 local Window = UI:MakeWindow({
-    Title = "Phantom Scanner v18",
+    Title = "Phantom Scanner v19",
     Author = "SMITH",
     Size = UDim2.fromOffset(570, 480),
 })
 
--- ===== Overview tab =====
+-- ===== Overview =====
 local OverviewTab = Window:MakeTab({
     Title = "Overview",
     Icon = "rbxassetid://4370306966",
@@ -1818,53 +2276,65 @@ OverviewTab:AddParagraph({
     Description = "Place ID: " .. tostring(PlaceId) .. " | Executor: " .. executorInfo .. " | UI: " .. usingLib,
 })
 
-OverviewTab:AddSection({ Title = "Scan Stages", Description = "Run each stage independently or all at once. v18 adds executor script discovery (getscripts/getloadedModules/getrunningScripts)." })
+OverviewTab:AddSection({ Title = "Scan Stages", Description = "v19 adds getgc walk, getsenv dump, obfuscator detection, parallel decompile, remote arg inference" })
 
 OverviewTab:AddButton({
-    Title = "Run Full Scan",
-    Description = "Walk ALL containers (incl CoreGui/CorePackages/Backpack), discover executor-hidden scripts, grab sources, decompile failed, scan security, classify tier+genre, export to .txt. One-shot everything.",
-    Callback = function() runStage("Full scan", stageFullScan, "Full scan complete — check save path") end,
+    Title = "Run Full Scan (v19)",
+    Description = "Walk + getgc + exec-discovery → sources (with garbage filter) → decompile (parallel) → env dump → security → remote inference → analysis → export .txt + .json",
+    Callback = function() runStage("Full scan", stageFullScan, "Full scan complete") end,
 })
 
 OverviewTab:AddButton({
-    Title = "Deep Walk (all containers + executor discovery)",
-    Description = "Walks every container including CoreGui, CorePackages, RobloxReplicatedStorage, and player Backpack. Then runs getscripts()/getloadedModules()/getrunningScripts() to catch scripts NOT in the instance tree (dynamically loaded, injected, runtime-required). No source grab — fast inventory.",
-    Callback = function() runStage("Deep walk", stageWalkOnly, "Walk complete — see Stats tab") end,
+    Title = "Deep Walk (containers + exec + getgc)",
+    Description = "Walks all client containers, executor discovery, AND getgc() to catch loadstring'd code. No source grab — fast inventory.",
+    Callback = function() runStage("Deep walk", stageWalkOnly, "Walk complete") end,
 })
 
 OverviewTab:AddButton({
-    Title = "Grab Sources Only",
-    Description = "Re-runs source extraction (getsrc / getscriptbytecode) on scripts already walked. Does NOT walk again — run this after Deep Walk if you want readable sources.",
-    Callback = function() runStage("Grab sources", stageGrabSources, "Sources grabbed — see Scripts tab") end,
+    Title = "Grab Sources",
+    Description = "getsrc + getscriptbytecode with garbage filter + obfuscator detection.",
+    Callback = function() runStage("Sources", stageGrabSources, "Sources grabbed") end,
 })
 
 OverviewTab:AddButton({
     Title = "Decompile Failed",
-    Description = "Re-tries the decompile function on scripts that returned NODECOMP on first pass. Some executors decompile on second attempt after warming up.",
-    Callback = function() runStage("Decompile retry", stageDecompileFailed, "Decompile retry complete") end,
+    Description = "Parallel retry of decompile on NODECOMP scripts.",
+    Callback = function() runStage("Decompile", stageDecompileFailed, "Decompile retry done") end,
+})
+
+OverviewTab:AddButton({
+    Title = "Dump Script Environments",
+    Description = "getsenv(module) for each ModuleScript/LocalScript — dumps globals the script set (module exports).",
+    Callback = function() runStage("Env dump", stageEnvDump, "Env dump complete") end,
 })
 
 OverviewTab:AddButton({
     Title = "Security Scan",
-    Description = "Pattern-matches grabbed sources for anti-cheat keywords, backdoor patterns (loadstring/require/getfenv), Discord webhook URLs, and require() calls. Output appears in Security tab.",
-    Callback = function() runStage("Security scan", stageSecurity, "Security scan complete — see Security tab") end,
+    Description = "AC / backdoor / webhook / require pattern matching.",
+    Callback = function() runStage("Security", stageSecurity, "Security scan complete") end,
+})
+
+OverviewTab:AddButton({
+    Title = "Infer Remote Args",
+    Description = "Scans source for :FireServer(...) / :InvokeServer(...) calls — extracts arg expressions.",
+    Callback = function() runStage("Remote infer", stageRemoteInfer, "Remote args inferred") end,
 })
 
 OverviewTab:AddButton({
     Title = "Tier + Genre Detect",
-    Description = "Classifies the game into TIER 1/2/3 based on remote naming, source visibility, state-value count, AC pattern density, webhook presence, dynamic script presence. Also detects genre. Output in Stats tab.",
-    Callback = function() runStage("Analyze", stageAnalyze, "Analysis complete — see Stats tab") end,
+    Description = "Classifies TIER 1/2/3 + genre based on remote naming, source visibility, AC, obfuscators, dynamic scripts.",
+    Callback = function() runStage("Analyze", stageAnalyze, "Analysis complete") end,
 })
 
 OverviewTab:AddSection({ Title = "Export" })
 
 OverviewTab:AddButton({
-    Title = "Export to File",
-    Description = "Builds the full .txt export (v18 format — includes script type breakdown, no script count cap) and writes to workspace root. Filename: <GameName>_<PlaceID>.txt.",
+    Title = "Export to File (.txt + .json)",
+    Description = "Writes both text and JSON exports.",
     Callback = function()
         if not State.lastExport then
             if #State.results == 0 then
-                UI:Notify({ Title = "Nothing to export", Content = "Run a scan first", Time = 3 })
+                UI:Notify({ Title = "Nothing", Content = "Run a scan first", Time = 3 })
                 return
             end
             stageAnalyze()
@@ -1874,12 +2344,12 @@ OverviewTab:AddButton({
 })
 
 OverviewTab:AddButton({
-    Title = "Copy Export to Clipboard",
-    Description = "Builds the export text and copies to clipboard instead of writing to file.",
+    Title = "Copy Export (TXT) to Clipboard",
+    Description = "Copies text export to clipboard.",
     Callback = function()
         if not State.lastExport then
             if #State.results == 0 then
-                UI:Notify({ Title = "Nothing to export", Content = "Run a scan first", Time = 3 })
+                UI:Notify({ Title = "Nothing", Content = "Scan first", Time = 3 })
                 return
             end
             stageAnalyze()
@@ -1890,38 +2360,70 @@ OverviewTab:AddButton({
 })
 
 OverviewTab:AddButton({
-    Title = "Copy Save Path",
-    Description = "Copies the path of the last saved .txt file to clipboard.",
+    Title = "Copy Export (JSON) to Clipboard",
+    Description = "Copies JSON export to clipboard.",
     Callback = function()
-        if SAVED_PATH then
-            copyText(SAVED_PATH)
-        else
-            UI:Notify({ Title = "No save", Content = "Nothing saved yet", Time = 2 })
+        if not State.lastJson then
+            if #State.results == 0 then
+                UI:Notify({ Title = "Nothing", Content = "Scan first", Time = 3 })
+                return
+            end
+            if not State.lastFingerprint then stageAnalyze() end
+            State.lastJson = buildJson(State.lastFingerprint, State.lastGenre)
         end
+        if State.lastJson then copyText(State.lastJson) end
     end,
 })
 
--- ===== Stats tab =====
+OverviewTab:AddButton({
+    Title = "Copy Save Path",
+    Description = "Copies the last save path.",
+    Callback = function()
+        if SAVED_PATH then copyText(SAVED_PATH)
+        else UI:Notify({ Title = "No save", Content = "Nothing saved yet", Time = 2 }) end
+    end,
+})
+
+-- ===== Stats =====
 local StatsTab = Window:MakeTab({
     Title = "Stats",
     Icon = "rbxassetid://4370306966",
-    Description = "Live scan counts, script type breakdown, and tier/genre result",
+    Description = "Live scan counts, script type breakdown, tier/genre",
 })
 
 StatsTab:AddParagraph({
     Title = "Live counts",
-    Description = "Updates after each scan stage. Shows script type breakdown (v18) and tier/genre.",
+    Description = "Updates every 2s.",
 })
 
 local statsParagraph
-statsParagraph = StatsTab:AddParagraph({
-    Title = "No scan yet",
-    Description = "",
-})
+statsParagraph = StatsTab:AddParagraph({ Title = "No scan yet", Description = "" })
+
+local function buildStatsLine()
+    return string.format(
+        "scripts: %d | remotes: %d | npcs: %d\nplayers: %d | values: %d | items: %d\nScript:%d Local:%d Module:%d Core:%d Dynamic:%d GC:%d\ngc-found:%d | env:%d | obf:%d | garbage:%d",
+        State.stats.total,
+        #State.remotes.events + #State.remotes.functions,
+        #State.objects.humanoids,
+        #State.objects.players,
+        #State.objects.values,
+        #State.objects.tools,
+        State.scriptTypes.Script,
+        State.scriptTypes.LocalScript,
+        State.scriptTypes.ModuleScript,
+        State.scriptTypes.CoreScript,
+        State.scriptTypes.Dynamic,
+        State.scriptTypes.GCFunction,
+        State.stats.gcDiscovered,
+        State.stats.envDumped,
+        State.stats.obfuscated,
+        State.stats.garbageFiltered
+    )
+end
 
 StatsTab:AddButton({
     Title = "Refresh Stats",
-    Description = "Re-reads current State and updates the paragraph above.",
+    Description = "Updates paragraph above.",
     Callback = function()
         if statsParagraph and statsParagraph.Set then
             statsParagraph:Set({ Title = "Stats", Description = buildStatsLine() })
@@ -1938,34 +2440,28 @@ task.spawn(function()
     end
 end)
 
--- ===== Scripts tab =====
+-- ===== Scripts =====
 local ScriptsTab = Window:MakeTab({
     Title = "Scripts",
     Icon = "rbxassetid://4370306966",
-    Description = "Browse ALL scripts found (including CoreScript and Dynamic) and copy their source",
-})
-
-ScriptsTab:AddParagraph({
-    Title = "Script browser",
-    Description = "v18 shows script type in the dropdown: [STATUS][TYPE] path. Types: Script (server), LocalScript (client), ModuleScript (shared), CoreScript (Roblox internal), Dynamic (runtime-loaded).",
+    Description = "Browse all scripts including CoreScript/Dynamic/GCFunction",
 })
 
 local selectedScript = nil
 local scriptDropdown = ScriptsTab:AddDropdown({
     Title = "Script",
-    Description = "All scripts found during last walk + executor discovery.",
-    Values = {"(none — run Deep Walk first)"},
-    Default = "(none — run Deep Walk first)",
+    Values = {"(none)"},
+    Default = "(none)",
     Callback = function(v) selectedScript = v end,
 })
 
 ScriptsTab:AddButton({
-    Title = "Refresh Script List",
-    Description = "Rebuilds the dropdown from current State. Run after Deep Walk or Grab Sources.",
+    Title = "Refresh List",
+    Description = "Rebuilds dropdown from State.",
     Callback = function()
         local list = getScriptPathList()
         if #list == 0 then
-            UI:Notify({ Title = "Empty", Content = "Run Deep Walk first", Time = 2 })
+            UI:Notify({ Title = "Empty", Content = "Walk first", Time = 2 })
             return
         end
         if scriptDropdown and scriptDropdown.Refresh then
@@ -1976,23 +2472,15 @@ ScriptsTab:AddButton({
 })
 
 ScriptsTab:AddButton({
-    Title = "Copy Source to Clipboard",
-    Description = "Copies the selected script's source to clipboard. Only works if status is SOURCE. If BYTECODE, copies bytecode. If RUNTIME-THREAD, nothing to copy.",
+    Title = "Copy Source",
+    Description = "Copies selected script source.",
     Callback = function()
-        if not selectedScript then
-            UI:Notify({ Title = "Pick one", Content = "Select a script first", Time = 2 })
-            return
-        end
+        if not selectedScript then return end
         local entry = findScriptByDisplay(selectedScript)
-        if not entry then
-            UI:Notify({ Title = "Not found", Content = "Script missing from state", Time = 2 })
-            return
-        end
+        if not entry then return end
         local text = ""
-        if entry.status == "SOURCE" then
-            text = entry.source
-        elseif entry.status == "BYTECODE" then
-            text = entry.bytecode
+        if entry.status == "SOURCE" then text = entry.source
+        elseif entry.status == "BYTECODE" then text = entry.bytecode
         else
             UI:Notify({ Title = "No data", Content = "Status: " .. entry.status, Time = 2 })
             return
@@ -2003,150 +2491,129 @@ ScriptsTab:AddButton({
 
 ScriptsTab:AddButton({
     Title = "Force Decompile Selected",
-    Description = "Re-runs the decompile function on the selected script, ignoring cached results.",
+    Description = "Re-decompile ignoring cache.",
     Callback = function()
         if not selectedScript then return end
         local entry = findScriptByDisplay(selectedScript)
         if not entry then return end
         task.spawn(function()
             local ok = decompileOne(entry)
-            if ok then
-                UI:Notify({ Title = "Decompiled", Content = "Source now available", Time = 2 })
-            else
-                UI:Notify({ Title = "Failed", Content = "Decompile returned empty", Time = 3 })
-            end
+            if ok then UI:Notify({ Title = "Decompiled", Content = "Source available", Time = 2 })
+            else UI:Notify({ Title = "Failed", Content = "Empty result", Time = 3 }) end
         end)
     end,
 })
 
--- ===== Remotes tab =====
+-- ===== Remotes =====
 local RemotesTab = Window:MakeTab({
     Title = "Remotes",
     Icon = "rbxassetid://4370306966",
-    Description = "Browse remotes and live-spy FireServer/InvokeServer calls",
-})
-
-RemotesTab:AddParagraph({
-    Title = "Remote inventory",
-    Description = "After a Walk, all RemoteEvents and RemoteFunctions appear here. [E] = event (FireServer), [F] = function (InvokeServer).",
+    Description = "Remotes + live spy (namecall + property + require)",
 })
 
 local selectedRemote = nil
 local remoteDropdown = RemotesTab:AddDropdown({
     Title = "Remote",
-    Description = "Pick a remote to copy its path",
-    Values = {"(none — run Deep Walk first)"},
-    Default = "(none — run Deep Walk first)",
+    Values = {"(none)"},
+    Default = "(none)",
     Callback = function(v) selectedRemote = v end,
 })
 
 RemotesTab:AddButton({
-    Title = "Refresh Remote List",
-    Description = "Rebuilds the dropdown from current State.",
+    Title = "Refresh List",
     Callback = function()
         local list = getRemotePathList()
-        if #list == 0 then
-            UI:Notify({ Title = "Empty", Content = "Run Deep Walk first", Time = 2 })
-            return
-        end
-        if remoteDropdown and remoteDropdown.Refresh then
-            remoteDropdown:Refresh(list, "Refresh")
-        end
+        if #list == 0 then return end
+        if remoteDropdown and remoteDropdown.Refresh then remoteDropdown:Refresh(list, "Refresh") end
         UI:Notify({ Title = "Loaded", Content = #list .. " remotes", Time = 2 })
     end,
 })
 
 RemotesTab:AddButton({
     Title = "Copy Selected Remote Path",
-    Description = "Copies the remote's full path (without [E]/[F] prefix) to clipboard.",
     Callback = function()
         if not selectedRemote then return end
-        local path = selectedRemote:gsub("^%[[EF]%] ", "")
-        copyText(path)
+        copyText((selectedRemote:gsub("^%[[EF]%] ", "")))
     end,
 })
 
 RemotesTab:AddButton({
     Title = "Copy All Remotes",
-    Description = "Copies the full remote list to clipboard.",
     Callback = function()
-        local list = getRemotePathList()
-        copyText(table.concat(list, "\n"))
+        copyText(table.concat(getRemotePathList(), "\n"))
     end,
 })
 
-RemotesTab:AddSection({ Title = "Live Remote Spy", Description = "Hook __namecall to capture FireServer/InvokeServer calls in real time" })
+RemotesTab:AddSection({ Title = "Live Spy (v19)", Description = "Captures FireServer/InvokeServer, Value writes, Humanoid writes, and require() calls" })
 
 RemotesTab:AddToggle({
     Title = "Enable Live Spy",
-    Description = "Installs a hookmetamethod hook on game.__namecall that logs every FireServer and InvokeServer call. Hook stays installed until toggled off or unloaded. Requires hookmetamethod/getrawmetatable/setreadonly/getnamecallmethod.",
+    Description = "Hooks __namecall + __index + __newindex + require.",
     Default = false,
     Callback = function(v)
         if v then
-            local ok = spyEnable()
-            if ok then
-                UI:Notify({ Title = "Spy ON", Content = "Capturing FireServer / InvokeServer", Time = 2 })
+            if spyEnable() then
+                UI:Notify({ Title = "Spy ON", Content = "All hooks installed", Time = 2 })
             else
-                UI:Notify({ Title = "Spy failed", Content = "Executor missing required functions", Time = 4 })
+                UI:Notify({ Title = "Failed", Content = "Missing executor funcs", Time = 4 })
             end
         else
             spyDisable()
-            UI:Notify({ Title = "Spy OFF", Content = "Hook kept installed, just not logging", Time = 2 })
+            UI:Notify({ Title = "Spy OFF", Content = "Hooks idle", Time = 2 })
         end
     end,
 })
 
 RemotesTab:AddButton({
-    Title = "Copy Spy Log",
-    Description = "Copies the last 200 captured remote calls to clipboard.",
+    Title = "Copy Spy Log (remote calls)",
     Callback = function()
-        if #Spy.log == 0 then
-            UI:Notify({ Title = "Empty", Content = "No calls captured yet", Time = 2 })
-            return
-        end
+        if #Spy.log == 0 then UI:Notify({ Title = "Empty", Content = "No calls yet", Time = 2 }) return end
         copyText(spyGetText())
     end,
 })
 
 RemotesTab:AddButton({
-    Title = "Clear Spy Log",
-    Description = "Empties the spy log buffer.",
+    Title = "Copy Prop Log (property writes)",
     Callback = function()
-        Spy.log = {}
-        UI:Notify({ Title = "Cleared", Content = "Spy log reset", Time = 1 })
+        if #Spy.propLog == 0 then UI:Notify({ Title = "Empty", Content = "No writes yet", Time = 2 }) return end
+        copyText(propGetText())
     end,
 })
 
 RemotesTab:AddButton({
-    Title = "Print Spy Log to Console",
-    Description = "Dumps the spy log to F9 developer console.",
+    Title = "Clear Both Logs",
     Callback = function()
-        if #Spy.log == 0 then
-            print("[Phantom Spy] no calls captured")
-            return
-        end
-        print("[Phantom Spy] === " .. #Spy.log .. " calls ===")
-        for _, e in ipairs(Spy.log) do
-            print("[Phantom Spy] " .. spyFormat(e))
-        end
-        print("[Phantom Spy] === end ===")
-        UI:Notify({ Title = "Printed", Content = #Spy.log .. " calls in F9", Time = 2 })
+        Spy.log = {}
+        Spy.propLog = {}
+        UI:Notify({ Title = "Cleared", Content = "Logs reset", Time = 1 })
     end,
 })
 
--- ===== Objects tab =====
+RemotesTab:AddButton({
+    Title = "Print Logs to Console",
+    Callback = function()
+        print("[Phantom Spy] === " .. #Spy.log .. " calls ===")
+        for _, e in ipairs(Spy.log) do print("[Phantom Spy] " .. spyFormat(e)) end
+        print("[Phantom Spy] === " .. #Spy.propLog .. " writes ===")
+        for _, e in ipairs(Spy.propLog) do
+            print(string.format("[Phantom Spy] %s %s.%s = %s", e.kind, e.path, e.key, e.value))
+        end
+        UI:Notify({ Title = "Printed", Content = "See F9", Time = 2 })
+    end,
+})
+
+-- ===== Objects =====
 local ObjectsTab = Window:MakeTab({
     Title = "Objects",
     Icon = "rbxassetid://4370306966",
-    Description = "Browse NPCs, players, values, tools, prompts, click detectors, spawns",
+    Description = "Browse NPCs, players, values, tools, prompts, clicks, spawns",
 })
 
 local selectedObjectKind = "npcs"
 local selectedObject = nil
 
-local objectKindDropdown = ObjectsTab:AddDropdown({
-    Title = "Object kind",
-    Description = "Which object list to browse.",
+ObjectsTab:AddDropdown({
+    Title = "Kind",
     Values = {"npcs", "players", "values", "tools", "prompts", "clicks", "spawns"},
     Default = "npcs",
     Callback = function(v) selectedObjectKind = v end,
@@ -2154,31 +2621,23 @@ local objectKindDropdown = ObjectsTab:AddDropdown({
 
 local objectListDropdown = ObjectsTab:AddDropdown({
     Title = "Items",
-    Description = "Refresh after picking a kind.",
     Values = {"(refresh first)"},
     Default = "(refresh first)",
     Callback = function(v) selectedObject = v end,
 })
 
 ObjectsTab:AddButton({
-    Title = "Refresh Item List",
-    Description = "Rebuilds the items dropdown for the selected object kind.",
+    Title = "Refresh Items",
     Callback = function()
         local list = getObjectList(selectedObjectKind)
-        if #list == 0 then
-            UI:Notify({ Title = "Empty", Content = "No " .. selectedObjectKind .. " (walk first?)", Time = 2 })
-            return
-        end
-        if objectListDropdown and objectListDropdown.Refresh then
-            objectListDropdown:Refresh(list, "Refresh")
-        end
-        UI:Notify({ Title = "Loaded", Content = #list .. " " .. selectedObjectKind, Time = 2 })
+        if #list == 0 then UI:Notify({ Title = "Empty", Content = "No " .. selectedObjectKind, Time = 2 }) return end
+        if objectListDropdown and objectListDropdown.Refresh then objectListDropdown:Refresh(list, "Refresh") end
+        UI:Notify({ Title = "Loaded", Content = #list .. " items", Time = 2 })
     end,
 })
 
 ObjectsTab:AddButton({
-    Title = "Copy Selected Item",
-    Description = "Copies the selected item's display line to clipboard.",
+    Title = "Copy Selected",
     Callback = function()
         if not selectedObject or selectedObject == "(refresh first)" then return end
         copyText(selectedObject)
@@ -2186,227 +2645,229 @@ ObjectsTab:AddButton({
 })
 
 ObjectsTab:AddButton({
-    Title = "Copy All Items (Current Kind)",
-    Description = "Copies every item in the current kind's list to clipboard.",
+    Title = "Copy All (Current Kind)",
     Callback = function()
         local list = getObjectList(selectedObjectKind)
-        if #list == 0 then return end
-        copyText(table.concat(list, "\n"))
+        if #list > 0 then copyText(table.concat(list, "\n")) end
     end,
 })
 
--- ===== Security tab =====
+-- ===== Security =====
 local SecurityTab = Window:MakeTab({
     Title = "Security",
     Icon = "rbxassetid://4370306966",
-    Description = "Anti-cheat, backdoor, and webhook detection results",
-})
-
-SecurityTab:AddParagraph({
-    Title = "Security report",
-    Description = "Run Security Scan stage first. Counts shown below; click buttons to copy full reports.",
+    Description = "AC / backdoor / webhook / obfuscator reports",
 })
 
 local secParagraph
-secParagraph = SecurityTab:AddParagraph({
-    Title = "No scan yet",
-    Description = "Run Security Scan from Overview tab",
-})
+secParagraph = SecurityTab:AddParagraph({ Title = "No scan", Description = "Run Security Scan first" })
 
 local function refreshSecurity()
     local text = string.format(
-        "Anti-Cheat pattern hits: %d\nBackdoor pattern hits: %d\nWebhook hits: %d\nRequire() calls: %d",
-        #State.acDetections, #State.bdDetections, #State.webhookHits, #State.requireMap
+        "Anti-Cheat hits: %d\nBackdoor hits: %d\nWebhook hits: %d\nRequire() calls: %d\nObfuscators: %d",
+        #State.acDetections, #State.bdDetections, #State.webhookHits, #State.requireMap, #State.obfuscators
     )
-    if #State.acDetections > 20 then
-        text = text .. "\n\n! STRONG AC SIGNATURE — expect validated remotes"
-    elseif #State.acDetections > 0 then
-        text = text .. "\n\n~ mild AC signature"
-    end
-    if #State.bdDetections > 0 then
-        text = text .. "\n\n! BACKDOOR PATTERNS — possible server-side injection"
-    end
-    if #State.webhookHits > 0 then
-        text = text .. "\n\n! DISCORD WEBHOOKS — game logs to Discord"
-    end
+    if #State.acDetections > 20 then text = text .. "\n\n! STRONG AC" end
+    if #State.bdDetections > 0 then text = text .. "\n\n! BACKDOOR" end
+    if #State.webhookHits > 0 then text = text .. "\n\n! WEBHOOK" end
+    if #State.obfuscators > 0 then text = text .. "\n\n! OBFUSCATED" end
     return text
 end
 
 SecurityTab:AddButton({
-    Title = "Refresh Security Summary",
-    Description = "Updates the paragraph above with current detection counts.",
+    Title = "Refresh Summary",
     Callback = function()
         if secParagraph and secParagraph.Set then
-            secParagraph:Set({ Title = "Security summary", Description = refreshSecurity() })
+            secParagraph:Set({ Title = "Security", Description = refreshSecurity() })
         end
     end,
 })
 
+local function reportLines(source, cap)
+    local lines = {}
+    for i, d in ipairs(source) do
+        if i > cap then table.insert(lines, "...more"); break end
+        if d.pattern then
+            table.insert(lines, string.format("%s [L%d] (%s): %s", d.script, d.line, d.pattern, d.text))
+        else
+            table.insert(lines, string.format("%s -> %s", d.script, d.type))
+        end
+    end
+    return lines
+end
+
 SecurityTab:AddButton({
     Title = "Copy AC Report",
-    Description = "Copies all anti-cheat pattern hits to clipboard.",
     Callback = function()
-        if #State.acDetections == 0 then
-            UI:Notify({ Title = "Empty", Content = "No AC hits", Time = 2 })
-            return
-        end
-        local lines = {}
-        for i, d in ipairs(State.acDetections) do
-            if i > 100 then
-                table.insert(lines, "...more")
-                break
-            end
-            table.insert(lines, string.format("%s [L%d] (%s): %s", d.script, d.line, d.pattern, d.text))
-        end
-        copyText(table.concat(lines, "\n"))
+        if #State.acDetections == 0 then return end
+        copyText(table.concat(reportLines(State.acDetections, 100), "\n"))
     end,
 })
 
 SecurityTab:AddButton({
     Title = "Copy Backdoor Report",
-    Description = "Copies all backdoor pattern hits to clipboard.",
     Callback = function()
-        if #State.bdDetections == 0 then
-            UI:Notify({ Title = "Empty", Content = "No backdoor hits", Time = 2 })
-            return
-        end
-        local lines = {}
-        for i, d in ipairs(State.bdDetections) do
-            if i > 100 then
-                table.insert(lines, "...more")
-                break
-            end
-            table.insert(lines, string.format("%s [L%d] (%s): %s", d.script, d.line, d.pattern, d.text))
-        end
-        copyText(table.concat(lines, "\n"))
+        if #State.bdDetections == 0 then return end
+        copyText(table.concat(reportLines(State.bdDetections, 100), "\n"))
     end,
 })
 
 SecurityTab:AddButton({
     Title = "Copy Webhook Report",
-    Description = "Copies all Discord webhook URL hits to clipboard.",
     Callback = function()
-        if #State.webhookHits == 0 then
-            UI:Notify({ Title = "Empty", Content = "No webhook hits", Time = 2 })
-            return
-        end
-        local lines = {}
-        for i, d in ipairs(State.webhookHits) do
-            if i > 50 then
-                table.insert(lines, "...more")
-                break
-            end
-            table.insert(lines, string.format("%s [L%d]: %s", d.script, d.line, d.text))
-        end
-        copyText(table.concat(lines, "\n"))
+        if #State.webhookHits == 0 then return end
+        copyText(table.concat(reportLines(State.webhookHits, 50), "\n"))
     end,
 })
 
--- ===== Settings tab =====
+SecurityTab:AddButton({
+    Title = "Copy Obfuscator Report",
+    Callback = function()
+        if #State.obfuscators == 0 then return end
+        copyText(table.concat(reportLines(State.obfuscators, 50), "\n"))
+    end,
+})
+
+-- ===== Settings =====
 local SettingsTab = Window:MakeTab({
     Title = "Settings",
     Icon = "rbxassetid://4370306966",
-    Description = "Tune scan performance, coverage, and output limits",
+    Description = "Tune performance, coverage, output",
 })
 
-SettingsTab:AddParagraph({
-    Title = "Performance",
-    Description = "Frame budget controls how often the scan yields to Roblox.",
-})
+SettingsTab:AddParagraph({ Title = "Performance", Description = "Frame budget + yield chunk control smoothness." })
 
 SettingsTab:AddSlider({
     Title = "Frame Budget (ms)",
-    Description = "Max ms per frame before yielding. 8 = balanced. Higher = faster scan, more lag.",
     Min = 1, Max = 30, Default = 8,
     Callback = function(v) CFG.frameBudgetMS = v end,
 })
 
 SettingsTab:AddSlider({
     Title = "Max Instances",
-    Description = "Hard cap on instances walked. 5M default (v18 raised from 1M).",
     Min = 10000, Max = 10000000, Default = 5000000,
     Callback = function(v) CFG.maxInstances = v end,
 })
 
 SettingsTab:AddSlider({
     Title = "Decompile Retries",
-    Description = "How many times to retry decompile on empty result.",
     Min = 1, Max = 5, Default = 2,
     Callback = function(v) CFG.decompRetries = v end,
 })
 
-SettingsTab:AddSection({ Title = "v18 Coverage Options" })
+SettingsTab:AddSection({ Title = "v19 Coverage" })
 
 SettingsTab:AddToggle({
-    Title = "Scan CoreGui / CorePackages",
-    Description = "When ON, walks Roblox internal services (CoreGui, CorePackages) for CoreScripts. These are Roblox's own UI/system scripts — usually not game-relevant but included for completeness. ON by default.",
+    Title = "getgc() Walk",
+    Description = "Catches loadstring'd code not in instance tree. ON by default.",
+    Default = true,
+    Callback = function(v) CFG.useGcWalk = v end,
+})
+
+SettingsTab:AddSlider({
+    Title = "GC Function Cap",
+    Description = "Cap on unique gc-sourced functions. 5000 default.",
+    Min = 100, Max = 20000, Default = 5000,
+    Callback = function(v) CFG.gcFunctionCap = v end,
+})
+
+SettingsTab:AddToggle({
+    Title = "getsenv() Dump",
+    Description = "Dumps env for ModuleScripts/LocalScripts.",
+    Default = true,
+    Callback = function(v) CFG.useEnvDump = v end,
+})
+
+SettingsTab:AddToggle({
+    Title = "Scan CoreGui/CorePackages",
     Default = true,
     Callback = function(v) CFG.scanCoreGui = v end,
 })
 
 SettingsTab:AddToggle({
-    Title = "Scan Player Backpack",
-    Description = "When ON, walks the local player's Backpack for tool-embedded LocalScripts. Catches scripts inside equipped/stored tools. ON by default.",
+    Title = "Scan Backpack",
     Default = true,
     Callback = function(v) CFG.scanBackpack = v end,
 })
 
 SettingsTab:AddToggle({
-    Title = "Use Executor Script Discovery",
-    Description = "When ON, uses getscripts()/getloadedModules()/getrunningScripts() to find scripts NOT in the instance tree. ON by default.",
+    Title = "Executor Discovery",
     Default = true,
     Callback = function(v) CFG.useExecDiscovery = v end,
 })
 
-SettingsTab:AddSection({ Title = "v18.2 Anti-Freeze (Large Games)" })
+SettingsTab:AddToggle({
+    Title = "Infer Remote Args",
+    Default = true,
+    Callback = function(v) CFG.inferRemoteArgs = v end,
+})
+
+SettingsTab:AddToggle({
+    Title = "Filter Garbage Sources",
+    Default = true,
+    Callback = function(v) CFG.filterGarbage = v end,
+})
+
+SettingsTab:AddToggle({
+    Title = "Parallel Decompile",
+    Default = true,
+    Callback = function(v) CFG.parallelDecompile = v end,
+})
+
+SettingsTab:AddSlider({
+    Title = "Parallel Cap",
+    Min = 1, Max = 16, Default = 4,
+    Callback = function(v) CFG.parallelCap = v end,
+})
+
+SettingsTab:AddToggle({
+    Title = "Save JSON Export",
+    Default = true,
+    Callback = function(v) CFG.saveJson = v end,
+})
+
+SettingsTab:AddSection({ Title = "Anti-Freeze" })
 
 SettingsTab:AddToggle({
     Title = "Skip Workspace Entirely",
-    Description = "When ON, does not walk Workspace at all. Use for games like Car Crushers 2 where Workspace has 50k+ parts and no scripts. Scripts in ReplicatedStorage/ServerScriptService/etc are still scanned.",
     Default = false,
     Callback = function(v) CFG.skipWorkspace = v end,
 })
 
 SettingsTab:AddSlider({
     Title = "Workspace Depth Limit",
-    Description = "Max depth to descend into Workspace. 5 = catches Workspace.Folder.Script but skips car part nests. 0 = unlimited (will freeze on massive games).",
     Min = 0, Max = 20, Default = 5,
     Callback = function(v) CFG.wsDepthLimit = v end,
 })
 
 SettingsTab:AddSlider({
-    Title = "Yield Chunk Size (anti-freeze)",
-    Description = "Yield to Roblox every N items processed. 10 = very smooth (slower scan). 50 = faster but may stutter. Default 10.",
+    Title = "Yield Chunk",
     Min = 1, Max = 100, Default = 10,
     Callback = function(v) CFG.yieldChunk = v end,
 })
 
 SettingsTab:AddSlider({
-    Title = "Max Scripts to Grab Source",
-    Description = "Cap on how many scripts to extract source from. 0 = no limit. Set to 200 if game has 1000+ scripts.",
+    Title = "Max Scripts to Grab",
     Min = 0, Max = 5000, Default = 0,
     Callback = function(v) CFG.maxScripts = v end,
 })
 
-SettingsTab:AddSection({ Title = "Output limits" })
+SettingsTab:AddSection({ Title = "Output Limits" })
 
 SettingsTab:AddSlider({
-    Title = "Max Source Chars (per script)",
-    Description = "Per-script source cap in export. 500k default (v18 raised from 300k).",
+    Title = "Max Source Chars",
     Min = 10000, Max = 2000000, Default = 500000,
     Callback = function(v) CFG.maxSourceChars = v end,
 })
 
 SettingsTab:AddSlider({
-    Title = "Max Bytecode Dump (per script)",
-    Description = "Per-script bytecode cap. 50k default (v18 raised from 20k).",
+    Title = "Max Bytecode Dump",
     Min = 1000, Max = 200000, Default = 50000,
     Callback = function(v) CFG.maxBytecodeDump = v end,
 })
 
 SettingsTab:AddToggle({
     Title = "Save Bytecode",
-    Description = "When ON, scripts that only yielded bytecode still get it dumped.",
     Default = true,
     Callback = function(v) CFG.saveBytecode = v end,
 })
@@ -2415,7 +2876,7 @@ SettingsTab:AddSection({ Title = "Unload" })
 
 SettingsTab:AddButton({
     Title = "Unload Scanner (Killswitch)",
-    Description = "Destroys UI, disables remote spy hook (restores original __namecall), clears all state. Clean teardown.",
+    Description = "Destroys UI, restores all hooks, clears state.",
     Callback = function()
         spyDisable()
         uninstallSpyHook()
@@ -2428,9 +2889,14 @@ SettingsTab:AddButton({
         State.bdDetections = {}
         State.webhookHits = {}
         State.requireMap = {}
+        State.obfuscators = {}
+        State.remoteArgPatterns = {}
+        State.envDumps = {}
+        State.gcFunctions = {}
         Spy.log = {}
+        Spy.propLog = {}
         UI:Destroy()
-        print("[Phantom v18] unloaded — all state cleared, spy hook restored")
+        print("[Phantom v19] unloaded")
     end,
 })
 
@@ -2438,10 +2904,9 @@ SettingsTab:AddButton({
 
 UI:Init()
 
-print("[Phantom v18.1] loaded — Game: " .. GameName)
-print("[Phantom v18.1] UI: " .. usingLib)
-print("[Phantom v18.1] Executor: " .. executorInfo)
-print("[Phantom v18.1] Save target: " .. EXPORT_FILENAME)
-print("[Phantom v18.1] NEW: Anti-freeze (yield every script), CoreGui/Backpack walk, executor discovery, script types")
-print("[Phantom v18.1] Tabs: Overview / Stats / Scripts / Remotes / Objects / Security / Settings")
+print("[Phantom v19.0] loaded")
+print("[Phantom v19.0] Game: " .. GameName .. " | PlaceId: " .. tostring(PlaceId))
+print("[Phantom v19.0] Executor: " .. executorInfo .. " | UI: " .. usingLib)
+print("[Phantom v19.0] TXT: " .. EXPORT_FILENAME .. " | JSON: " .. JSON_FILENAME)
+print("[Phantom v19.0] NEW: getgc, getsenv, obfuscator detect, garbage filter, parallel decompile, remote arg inference, prop spy, require hook, JSON export")
 print("BUILD OK")
