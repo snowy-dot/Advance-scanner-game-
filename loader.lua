@@ -419,8 +419,26 @@ local function makeAdapter(lib)
 end
 
 local function makeFallback()
-    -- Minimal fallback omitted for brevity, assuming Rayfield works.
-    return { MakeWindow = function() return { MakeTab = function() return {} end, Notify = function() end end end, Init = function() end, Destroy = function() end }
+    local Shim = {}
+    local mockTab = {
+        AddParagraph = function() return { Set = function() end } end,
+        AddSection = function() end,
+        AddButton = function() end,
+        AddToggle = function() end,
+        AddSlider = function() end,
+        AddDropdown = function() return { Refresh = function() end } end,
+        AddInput = function() end,
+        AddProgress = function() return { Set = function() end, SetText = function() end } end
+    }
+    function Shim:MakeWindow()
+        return {
+            MakeTab = function() return mockTab end,
+            Notify = function(_, o) print("[Phantom]", o.Title, o.Content) end
+        }
+    end
+    function Shim:Init() end
+    function Shim:Destroy() end
+    return Shim
 end
 
 do
